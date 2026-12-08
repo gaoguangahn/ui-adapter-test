@@ -1,0 +1,52 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+Rectangle {
+    id: panel
+    property var entry: ({})
+    property real zoom: 0
+    onEntryChanged: if (image.source.toString() !== (entry.url || "")) zoom = 0
+    radius: 5
+    color: Theme.preview
+    clip: true
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+        Rectangle {
+            Layout.fillWidth: true; height: 38; color: "#f4f5f7"
+            RowLayout {
+                anchors.fill: parent
+                Item { Layout.fillWidth: true }
+                ToolAction { text: "适应窗口"; quiet: true; onClicked: panel.zoom = 0 }
+                ToolAction { text: "－"; quiet: true; onClicked: panel.zoom = Math.max(0.1, (panel.zoom || image.fitScale) / 1.25) }
+                ToolAction { text: Math.round((panel.zoom || image.fitScale) * 100) + "%"; quiet: true; onClicked: panel.zoom = 1 }
+                ToolAction { text: "＋"; quiet: true; onClicked: panel.zoom = Math.min(5, (panel.zoom || image.fitScale) * 1.25) }
+            }
+        }
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Flickable {
+                id: viewport
+                anchors.fill: parent; anchors.margins: 14; clip: true
+                contentWidth: Math.max(width, image.width)
+                contentHeight: Math.max(height, image.height)
+                Image {
+                    id: image
+                    readonly property real fitScale: Math.min(viewport.width / Math.max(1, sourceSize.width),
+                                                               viewport.height / Math.max(1, sourceSize.height), 1)
+                    x: (viewport.contentWidth - width) / 2; y: (viewport.contentHeight - height) / 2
+                    width: sourceSize.width * (panel.zoom || fitScale)
+                    height: sourceSize.height * (panel.zoom || fitScale)
+                    source: panel.entry.url || ""
+                    fillMode: Image.PreserveAspectFit; asynchronous: true
+                }
+                ScrollBar.vertical: ScrollBar {}
+                ScrollBar.horizontal: ScrollBar {}
+            }
+            Label { anchors.centerIn: parent; visible: !panel.entry.url || image.status === Image.Error; text: panel.entry.key ? "原图无法读取" : "没有可预览的截图"; color: Theme.muted }
+        }
+    }
+}
