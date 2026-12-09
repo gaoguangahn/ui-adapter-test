@@ -42,6 +42,35 @@ class AdbDriver:
     def long_click(self, *, point, duration):
         self.device.long_click(*point, duration=duration)
 
+    def act_on_node(self, selector, bounds, action, text=None):
+        """Return False only when the node disappeared before dispatch."""
+        from uiautomator2.exceptions import UiObjectNotFoundError
+
+        group = self.device(**selector)
+        try:
+            count = group.count
+            if count == 1:
+                obj = group
+            else:
+                matches = []
+                for index in range(count):
+                    item = group[index]
+                    rect = item.info["bounds"]
+                    if tuple(rect[k] for k in ("left", "top", "right", "bottom")) == bounds:
+                        matches.append(item)
+                if len(matches) != 1:
+                    return False
+                obj = matches[0]
+            if action == "click":
+                obj.click(timeout=0)
+            elif action == "long_click":
+                obj.long_click(duration=2.0, timeout=0)
+            else:
+                obj.set_text(text, timeout=0)
+        except UiObjectNotFoundError:
+            return False
+        return True
+
     def find_element(self, **selector):
         return self.device(**selector)
 

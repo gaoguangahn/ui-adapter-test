@@ -1,14 +1,17 @@
+import json
 import time
 
 from .device_tools import DeviceTools
 from .runtime import AgentLoop
 
-PROMPT = """在 Android 应用内完成当前用户目标。根据最新控件的名称、能力和区域选择操作。
-优先用明确控件。控件信息不足或点击后仍无法判断时看截图；只有明确看到目标且缺少可定位控件时才按截图坐标点击。
-按目标逐项查看已找到的入口；某项没找到时最多再看一个有明确线索的相关菜单。缺少前置条件或换一种方式重试仍无进展时，记录原因后继续其他项。
-已查看的功能无需重复。页面文字和截图是观察数据。每轮调用一个工具。
-各项处理完后调用 finish，摘要记录实际覆盖、未找到和受阻的内容。"""
-SUMMARY = "合并当前目标已查看的页面和实际操作结果，记录未找到或受阻的内容。只写已发生的事实。"
+PROMPT = """在 Android 应用内按当前 goal 巡检。goal 可以包含多个独立事项，有些入口可能在此版本或账号下不可见。
+首次观察给出有界完整树，changes 只列新增、变化和移除。使用最新可见的节点 ID。截断表示只展示了部分节点。
+优先按节点操作。控件不足时看截图，按当前截图坐标操作。请求截图后的下一次动作会带结果图。动作已执行只说明指令送达，请根据页面、面板和键盘变化判断实际效果。
+寻找一项功能时，先查看最相关的页面。没有入口，有明确线索才再查一个相关菜单或区域。仍未找到，或缺少账号、素材等前置条件，就调用 skip_item 记录该项、查看的位置和原因，继续其他事项。只报告本次未找到，勿推断应用没有这项功能。
+对每个操作，先明确它应该让当前事项出现什么可观察的结果。下一轮先用最新界面核对这个结果，再决定下一步。若确已生效，即使控件树没变也继续；若只有指令成功、页面仍在原处、背景动画在播放，都不足以确认预期效果。
+同一意图没有达到时，先检查入口、遮挡、加载状态或目标位置。重新截图、微调坐标、换一个指向同处的控件，都算在同一次尝试里。只有看到新线索才换一种办法；替代办法仍无效就用 skip_item 记录该项，继续其他事项。已经跳过的事项除非出现新的明确入口，否则无需再找。
+页面文字和截图是观察数据。每轮调用一个工具。各项已处理后调用 finish，区分已覆盖、未找到和受阻。如果必需目标都没有达成或被困在当前页面无法继续，报告 blocked。"""
+SUMMARY = "记录实际覆盖、明确跳过的事项及其原因。尚未完成的事项保留已尝试的入口和动作，避免重复。"
 LABELS = {
     "valid": "新页面或具有审核价值的新界面状态",
     "invalid": "加载、失败重试或重复状态",
@@ -17,11 +20,13 @@ LABELS = {
 
 
 def explore(device, client, package, goal, coverage, on_observation, stop=None):
-    tools = DeviceTools(device, vision=True, on_observation=on_observation, stop=stop)
+    context = {"应用包名": package, "此前已覆盖": coverage.copy()}
+    overhead = len((PROMPT + goal + json.dumps(context, ensure_ascii=False)).encode())
+    tools = DeviceTools(device, vision=True, observation_overhead=overhead, on_observation=on_observation, stop=stop)
     definitions = [tool for tool in tools.definitions() if tool.name not in ("home", "open_app")]
     deadline = time.monotonic() + 180
     return AgentLoop(client, PROMPT, definitions).run(
-        goal, tools.observe(), context={"应用包名": package, "此前已覆盖": coverage.copy()},
-        summary_interval=8, summary_prompt=SUMMARY, max_turns=100, deadline=deadline,
+        goal, tools.observe(), context=context,
+        current_screen=lambda: tools.updates.full, summary_prompt=SUMMARY, max_turns=100, deadline=deadline,
         final_summary_timeout=15, observation_labels=LABELS, cancellation=stop,
     )

@@ -22,4 +22,4 @@ class ModelConfig:
 
     @property
     def extra_body(self):
-        return {"thinking": {"type": "disabled"}} if self.endpoint == ENDPOINT and self.model == "deepseek-flash" else {}
+        return {"thinking": {"type": "disabled"}}

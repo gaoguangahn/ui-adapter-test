@@ -32,7 +32,7 @@
 | 改业务目标或审核判据 | 在「执行测试」编辑场景和目标，在「问题定义」维护要检查的问题。默认场景在 `app/storage/plans.py`，默认问题在 `app/storage/issues.py`。 |
 | 改审核提示词和输出格式 | `app/review/service.py` 的 `PROMPT` 和 `inspect_image()`。模型返回 `issues` 数组，条目包含 `issue_id` 和 `reason`。 |
 
-模型接口使用 OpenAI 兼容的 Chat Completions。Base URL 可填写服务根地址或完整的 `/chat/completions` 地址。自动操作需要工具调用能力，截图审核需要图像输入。设置中的「测试连接」验证文本请求。
+模型接口使用 OpenAI 兼容的 Chat Completions。Base URL 可填写服务根地址或完整的 `/chat/completions` 地址。自动操作需要工具调用能力，截图审核需要图像输入。设置中的「测试连接」验证文本请求。探索、审核和测试连接统一发送 `thinking.type=disabled`，自定义网关需要接受这一参数。
 
 ## 从源码启动
 

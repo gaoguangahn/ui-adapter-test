@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from itertools import islice
 
 import cv2
 import numpy as np
@@ -12,42 +11,37 @@ from lxml import etree
 
 from ..devices.adb import AdbDriver
 
+ANDROID_ROLES = {
+    "TextView": "text", "EditText": "textbox", "Button": "button",
+    "ImageButton": "button", "ImageView": "image", "CheckBox": "checkbox",
+    "RadioButton": "radio", "Switch": "switch", "SeekBar": "slider",
+    "ListView": "list", "RecyclerView": "list", "ScrollView": "scroll",
+}
+
 _BOUNDS = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 Bounds = tuple[int, int, int, int]
-MAX_CONTROLS = 40
-MAX_PAGE_TEXT = 12
 
 
 @dataclass(frozen=True)
 class Control:
     id: str
+    parent: str
     role: str
     label: str
     value: str
     states: tuple[str, ...]
     bounds: Bounds
     selector: dict[str, str]
-    parent_label: str
-    row_label: str = ""
-    row_resource_id: str = ""
-    secure: bool = False
-    in_list: bool = False
-    child_text: str = ""
 
-    @property
-    def identity(self) -> tuple:
-        return (self.role, self.label, self.child_text, self.parent_label, self.row_label,
-                self.row_resource_id, self.bounds, tuple(self.selector.items()))
-
-    def describe(self) -> str:
-        parts = [self.id, self.role, self.label or "未命名控件", *self.states]
-        if self.row_label or self.parent_label:
-            parts.append(f"所在区域={self.row_label or self.parent_label}")
-        if self.value:
-            parts.append(f"值={self.value}")
-        if self.child_text:
-            parts.append(f"内含文字={self.child_text}")
-        return " | ".join(parts)
+    def describe(self, *, hierarchy=True) -> str:
+        parts = [self.id, self.role, self.label, *self.states]
+        if self.value and self.value != self.label:
+            parts.append(self.value)
+        if self.parent and hierarchy:
+            parts.append(f"parent={self.parent}")
+        if hierarchy and self.selector.get("resourceId"):
+            parts.append(f"resource={self.selector['resourceId']}")
+        return " | ".join(filter(None, parts))
 
 
 @dataclass(frozen=True)
@@ -71,9 +65,9 @@ class Screen:
             "package": self.package,
             "activity": self.activity,
             "tree_available": self.available,
-            "controls": [control.describe() for control in self.controls[:MAX_CONTROLS]],
-            "text": [f"t{index} | {text}" for index, text in enumerate(self.text[:MAX_PAGE_TEXT], 1)],
-            "truncated": len(self.controls) > MAX_CONTROLS or len(self.text) > MAX_PAGE_TEXT,
+            "controls": [control.describe(hierarchy=False) for control in self.controls],
+            "text": list(self.text),
+            "truncated": False,
         }
 
 
@@ -87,9 +81,8 @@ def read_screen(device: AdbDriver, revision: int) -> Screen:
     if root.tag != "hierarchy":
         raise ValueError("Android UI 层级缺少 hierarchy 根节点")
     controls = []
-    labels = []
     secure_regions = []
-    child_labels = {}
+    node_ids = {}
     for node in root.iter("node"):
         bounds = _visible_bounds(node, size)
         if bounds is None:
@@ -98,25 +91,21 @@ def read_screen(device: AdbDriver, revision: int) -> Screen:
         if secure:
             secure_regions.append(bounds)
         states = _states(node)
-        if not states:
-            label = _label(node)
-            if label:
-                parent = next((parent for parent in node.iterancestors("node")
-                               if parent.get("clickable") == "true" or parent.get("long-clickable") == "true"), None)
-                if parent is None:
-                    labels.append(label)
-                else:
-                    child_labels.setdefault(parent, []).append(label)
+        selector = {key: node.get(attr) for key, attr in (
+            ("className", "class"), ("resourceId", "resource-id"),
+            ("description", "content-desc"), ("text", "text"),
+        ) if node.get(attr) and (key != "text" or not secure)}
+        label = _label(node)
+        resource = selector.get("resourceId", "")
+        if not (states or label or resource):
             continue
-        controls.append((node, bounds, states))
-    nodes = tuple(
-        _control(node, f"e{index}", bounds, states, child_labels, size)
-        for index, (node, bounds, states) in enumerate(controls, start=1)
-    )
-    return Screen(
-        f"obs_{revision}", package, activity, size, nodes,
-        tuple(dict.fromkeys(labels)), tuple(secure_regions), True,
-    )
+        parent = next((node_ids[a] for a in node.iterancestors() if a in node_ids), "")
+        local_id = str(len(controls) + 1)
+        node_ids[node] = local_id
+        role = node.get("class", "控件").rsplit(".", 1)[-1]
+        controls.append(Control(local_id, parent, ANDROID_ROLES.get(role, role), label or resource.rsplit("/", 1)[-1],
+                                selector.get("text", "")[:160], states, bounds, selector))
+    return Screen(f"obs_{revision}", package, activity, size, tuple(controls), (), tuple(secure_regions), True)
 
 
 def _visible_bounds(node: etree._Element, size: tuple[int, int]) -> Bounds | None:
@@ -141,8 +130,8 @@ def _states(node: etree._Element) -> tuple[str, ...]:
     ) if node.get(attr) == "true"]
     if role == "EditText" or node.get("editable") == "true":
         states.append("可编辑")
-    if not states:
-        return ()
+    if node.get("selected") == "true":
+        states.append("已选择")
     if node.get("enabled") == "false":
         states.append("不可用")
     if node.get("focused") == "true":
@@ -150,66 +139,6 @@ def _states(node: etree._Element) -> tuple[str, ...]:
     if node.get("checkable") == "true":
         states.append("已选中" if node.get("checked") == "true" else "未选中")
     return tuple(states)
-
-
-def _control(node: etree._Element, control_id: str, bounds: Bounds, states: tuple[str, ...],
-             child_labels: dict[etree._Element, list[str]], size: tuple[int, int]) -> Control:
-    secure = node.get("password") == "true"
-    editable = "可编辑" in states
-    resource = node.get("resource-id", "")
-    label = _label(node)
-    child_text = ""
-    if editable:
-        label = node.get("content-desc") or node.get("hint") or resource.rsplit("/", 1)[-1] or label
-    elif not label:
-        child_text = " / ".join(dict.fromkeys(child_labels.get(node, [])[:3]))
-        label = resource.rsplit("/", 1)[-1]
-
-    parent_label = next((name for parent in node.iterancestors("node") if (name := _label(parent))), "")
-    selector = {key: value for key, attr in (
-        ("className", "class"), ("resourceId", "resource-id"), ("description", "content-desc"),
-        ("text", "text"),
-    ) if (value := node.get(attr)) and (key != "text" or not secure)}
-    value = node.get("text", "")[:120] if editable and not secure else ""
-    role = node.get("class", "控件").rsplit(".", 1)[-1]
-    row_label, row_id = _row_context(node, size)
-    in_list = any(_is_list(parent) for parent in node.iterancestors("node"))
-    return Control(control_id, role, label[:120], value, states, bounds, selector, parent_label,
-                   row_label, row_id, secure, in_list, child_text[:120])
-
-
-def _is_list(node: etree._Element) -> bool:
-    return node.get("scrollable") == "true" or node.get("class", "").endswith(("ListView", "GridView", "RecyclerView"))
-
-
-def _row_context(node: etree._Element, size: tuple[int, int]) -> tuple[str, str]:
-    # 从附近的兄弟节点找行标题，在滚动容器边界停止，避免借用其他行的文字。
-    branch = node
-    nearest = ("", "")
-    for container in islice(node.iterancestors("node"), 3):
-        parent = container.getparent()
-        if _is_list(container) or parent.tag == "hierarchy":
-            break
-        labels = []
-        for sibling in container.iterchildren("node"):
-            if sibling is branch:
-                continue
-            for child in sibling.iter("node"):
-                if _states(child) or child.get("password") == "true" or _visible_bounds(child, size) is None:
-                    continue
-                if label := _label(child):
-                    labels.append((label, child.get("resource-id", "").rsplit("/", 1)[-1]))
-                    break
-        preferred = [label for label, resource in labels if resource.endswith(("title", "label", "name"))]
-        names = set(preferred or [label for label, _ in labels])
-        if len(names) == 1:
-            context = (names.pop(), container.get("resource-id", ""))
-            if _is_list(parent):
-                return context
-            if not nearest[0]:
-                nearest = context
-        branch = container
-    return nearest
 
 
 def capture_screen(device: AdbDriver, screen: Screen) -> np.ndarray:

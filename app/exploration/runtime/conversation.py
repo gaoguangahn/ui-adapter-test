@@ -2,6 +2,7 @@
 
 import base64
 import json
+from .compaction import HistoryBudget
 
 from .contracts import ToolResult
 
@@ -33,12 +34,22 @@ class Conversation:
         self.messages: list[dict] = []
         self.start_segment()
 
-    def start_segment(self, summary: str = "") -> None:
+    def start_segment(self, summary: str = "", full_screen: dict | None = None) -> None:
         text = self.task
         if summary:
             text += f"\n已确认的进度：{summary}"
-        text += f"\n当前观察：{encode(self.latest.data)}"
-        self.messages = [self.system, user_message(text, self.latest.image)]
+        data = self.latest.data
+        if full_screen:
+            observed = data.get("observation", data)
+            data = full_screen | {k: v for k, v in observed.items() if k.startswith("screenshot_")}
+        prefix = text + "\n当前观察："
+        opening = user_message(prefix + encode(data), self.latest.image)
+        self.messages = [self.system, opening]
+        self.budget = HistoryBudget()
+        self.budget.observe(opening, data, prefix)
+
+    def needs_summary(self, input_tokens: int) -> bool:
+        return input_tokens >= 24000 or self.budget.text_bytes >= 96000
 
     def summary_request(self, prompt: str) -> list[dict]:
         return [*self.messages, user_message(prompt)]
@@ -55,6 +66,10 @@ class Conversation:
         return [*messages, user_message(prompt, self.latest.image)]
 
     def append_result(self, call_id: str, output: ToolResult) -> None:
-        self.messages.append({"role": "tool", "tool_call_id": call_id, "content": encode(output.data)})
+        message = {"role": "tool", "tool_call_id": call_id, "content": encode(output.data)}
+        self.messages.append(message)
+        self.budget.observe(message, output.data)
         if output.image is not None:
-            self.messages.append(user_message(_SCREENSHOT_NOTE, output.image))
+            picture = user_message(_SCREENSHOT_NOTE, output.image)
+            self.messages.append(picture)
+            self.budget.track_image(picture)

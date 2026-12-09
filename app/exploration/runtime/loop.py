@@ -10,6 +10,7 @@ from ...diagnostics import event, log_context
 from ...tasks import Cancellation, Cancelled
 from .contracts import AgentError, AgentResult, ModelTurn, Tool, ToolResult
 from .conversation import Conversation, user_message
+from .loop_guard import LoopGuard
 from .progress import recorded_progress
 
 
@@ -33,7 +34,7 @@ class AgentLoop:
         *,
         context: dict | None = None,
         finish_tool: Tool | None = None,
-        summary_interval: int,
+        current_screen,
         summary_prompt: str,
         max_turns: int,
         deadline: float,
@@ -43,8 +44,12 @@ class AgentLoop:
     ) -> AgentResult:
         started = time.monotonic()
         turns = []
+        skipped = {}
+        guard = LoopGuard()
 
         def result(status: str, summary: str, *, stop_reason: str | None = None) -> AgentResult:
+            if skipped:
+                summary += "\n跳过事项：" + "；".join(f"{item}（{why}）" for item, why in skipped.items())
             return AgentResult(status, summary, turns, time.monotonic() - started, stop_reason=stop_reason)
 
         def stop(reason: str) -> AgentResult:
@@ -62,7 +67,15 @@ class AgentLoop:
         def finish(status: str, summary: str) -> ToolResult:
             return ToolResult({"status": status, "reason": summary})
 
-        tools = self.tools | {"finish": finish_tool or Tool(
+        def skip_item(item: str, reason: str) -> ToolResult:
+            skipped[item] = reason
+            return ToolResult({"skipped": item, "reason": reason, "next": "继续其他事项；全部处理后调用 finish"})
+
+        tools = self.tools | {"skip_item": Tool(
+            "skip_item", "记录当前未找到或受阻的一项。设备保持原位，继续本 goal 的其他事项。",
+            {"item": {"type": "string", "minLength": 1, "maxLength": 120},
+             "reason": {"type": "string", "minLength": 1, "maxLength": 250}}, skip_item),
+            "finish": finish_tool or Tool(
             "finish", "当前目标已完成、应跳过或无法继续时结束。摘要记录本目标实际访问的界面、操作和确认结果，以及跳过或受阻原因。",
             {"status": {"type": "string", "enum": ["completed", "blocked"]},
              "summary": {"type": "string", "minLength": 1, "maxLength": 500}},
@@ -83,9 +96,8 @@ class AgentLoop:
             }
         definitions = [tool.definition() for tool in tools.values()]
         history = Conversation(self.system_prompt, goal, context, initial)
-        segment_turns = 0
-        repeat = 0
-        previous = None
+        input_tokens = 0
+        decision_tools = [d for d in definitions if d["function"]["name"] in ("skip_item", "finish")]
         for step in range(1, max_turns + 1):
             if cancellation and cancellation.requested:
                 return stopped()
@@ -96,7 +108,7 @@ class AgentLoop:
             turns.append(record)
             requested = time.monotonic()
             # 最后一次调用留给执行模型判断目标是否已完成。
-            summarize = summary_interval > 0 and segment_turns == summary_interval and step < max_turns
+            summarize = history.needs_summary(input_tokens) and step < max_turns
             try:
                 with log_context(step=step, purpose="进度摘要" if summarize else "操作决策"):
                     if summarize:
@@ -105,7 +117,8 @@ class AgentLoop:
                             history.summary_request(summary_prompt), definitions, timeout=remaining, tool_choice="none",
                         )
                     else:
-                        turn = self.model.complete(history.messages, definitions, timeout=remaining)
+                        available = decision_tools if guard.require_decision else definitions
+                        turn = self.model.complete(history.messages, available, timeout=remaining)
             except Cancelled:
                 return stopped()
             except AgentError as exc:
@@ -120,12 +133,13 @@ class AgentLoop:
                 summary = turn.text
                 if summary:
                     record["summary"] = summary
-                    history.start_segment(summary)
+                    history.start_segment(summary, current_screen())
                 else:
                     record["error"] = "模型未返回进度摘要"
                     event("进度摘要缺失", level=logging.WARNING, step=step)
-                segment_turns = 0
+                input_tokens = 0
                 continue
+            input_tokens = turn.usage.get("input_tokens", 0)
             calls = turn.message.get("tool_calls") or []
             if not _can_answer(calls):
                 # 没有可配对的调用 ID 时，追加纠正提示，设备不发生动作。
@@ -150,6 +164,8 @@ class AgentLoop:
                 record["tool"] = name
                 if not isinstance(name, str) or name not in tools:
                     raise ValueError("工具未注册")
+                if guard.require_decision and name not in ("skip_item", "finish"):
+                    raise ValueError("当前事项需要调用 skip_item 或 finish")
                 arguments = json.loads(function["arguments"])
                 if not isinstance(arguments, dict):
                     raise ValueError("工具参数必须为 JSON 对象")
@@ -184,8 +200,9 @@ class AgentLoop:
                     event("设备工具失败", level=logging.WARNING, step=step, tool=name, reason=str(exc))
                     history.append_result(call["id"], ToolResult({"executed": "unknown", "reason": str(exc)}))
                     return stop(str(exc))
-                history.latest = output
-                segment_turns += 1
+                if "observation_id" in output.data or "observation" in output.data:
+                    history.latest = output
+
                 observation = output.data.get("observation", output.data)
                 event("工具结果", level=logging.WARNING if output.data.get("ok") is False else logging.INFO,
                       step=step, tool=name, observation=observation.get("observation_id"),
@@ -200,12 +217,13 @@ class AgentLoop:
             if time.monotonic() >= deadline:
                 return stop("AI 任务超时")
 
-            # 同一工具不断得到同一失败结果时，提前退出，避免浪费调用。
-            failure = (record.get("tool"), output.data.get("reason")) if output.data.get("ok") is False else None
-            repeat = repeat + 1 if failure is not None and failure == previous else 0
-            previous = failure
-            if repeat >= 2:
-                return stop(f"工具重复失败：{failure[1]}")
+            if record.get("tool") == "skip_item" and "skipped" in output.data:
+                guard = LoopGuard()
+                continue
+            notice = guard.feedback(record.get("tool"), record.get("arguments", {}), output.data, current_screen())
+            if notice:
+                record["loop_notice"] = notice
+                history.messages.append(user_message(notice))
         return stop(f"AI 任务达到模型调用上限（{max_turns} 轮）")
 
     def _summarize_stop(
