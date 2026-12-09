@@ -36,13 +36,15 @@
 
 ## 从源码启动
 
-在 Windows 上准备 Python 3.12 和 PowerShell 7。从项目目录执行下列命令。已有可用的 `.venv` 时，直接安装依赖即可。
+在 Windows 上准备 uv 和 PowerShell 7。项目的 Python 版本范围、运行依赖和构建依赖均在 `pyproject.toml` 中声明。首次运行时从项目目录执行下列命令。已有 Python 3.12 的 `.venv` 时，可以跳过创建环境。
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+uv venv --python 3.12
+uv pip install --python .\.venv\Scripts\python.exe -r pyproject.toml --group build
 .\.venv\Scripts\python.exe main.py
 ```
+
+安装命令包含 `build` 组中的 PyInstaller。只运行源码时可省略 `--group build`。`uv pip install` 会从项目配置解析并安装依赖，无需锁文件。若使用 `uv sync --group build`，uv 会在本地生成 `uv.lock`，该文件已被 Git 忽略。
 
 连接 Android 真机时，开启 USB 调试并在手机上确认电脑的授权。开发时也可从命令行调试。
 
@@ -56,7 +58,7 @@ py -3.12 -m venv .venv
 
 ## 构建与发布
 
-在项目目录运行 `.\build.ps1`。脚本用项目的虚拟环境调用 PyInstaller，以目录模式构建。中间产物在 `build/`，发布目录包含以下内容。
+安装 `build` 组后，在项目目录运行 `.\build.ps1`。脚本用项目的虚拟环境调用 PyInstaller，以目录模式构建。中间产物在 `build/`，发布目录包含以下内容。
 
 ```text
 dist/

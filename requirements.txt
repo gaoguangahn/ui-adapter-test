@@ -1,7 +1,0 @@
-PySide6-Essentials>=6.8,<7
-uiautomator2>=3.4,<4
-adbutils>=2.8,<3
-requests>=2.32,<3
-opencv-python-headless>=4.10,<5
-lxml>=5,<7
-Pillow>=11,<14
