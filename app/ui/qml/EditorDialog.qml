@@ -7,6 +7,9 @@ Dialog {
     signal saveRequested()
     property string actionText: "保存"
     property bool actionEnabled: true
+    property bool actionDanger: false
+    property string cancelText: "取消"
+    property bool cancelEnabled: true
     modal: true
     padding: 34
     width: 620
@@ -27,8 +30,12 @@ Dialog {
             Layout.bottomMargin: 20
             spacing: 16
             Item { Layout.fillWidth: true }
-            ToolAction { Layout.preferredWidth: 100; text: "取消"; onClicked: panel.close() }
-            ToolAction { objectName: "saveEditor"; Layout.preferredWidth: 100; text: panel.actionText; enabled: panel.actionEnabled; primary: true; onClicked: panel.saveRequested() }
+            ToolAction { Layout.preferredWidth: 100; text: panel.cancelText; enabled: panel.cancelEnabled; onClicked: panel.close() }
+            ToolAction {
+                objectName: "saveEditor"; Layout.preferredWidth: 112; text: panel.actionText
+                enabled: panel.actionEnabled; primary: true; danger: panel.actionDanger
+                onClicked: panel.saveRequested()
+            }
         }
     }
 }

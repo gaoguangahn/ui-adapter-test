@@ -1,14 +1,20 @@
 import base64
 import io
 import json
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import asdict
+from logging import WARNING
 from pathlib import Path
 
 import requests
 from PIL import Image, ImageOps
 
-from ..storage.files import now, uid
+from ..diagnostics import event, log_context
+from ..model.trace import model_call, token_usage
+from ..storage.files import now, read, uid
 from ..storage.schemas import ImageReview, ReviewBatch
+from ..tasks import Cancellation, Cancelled, background_call
 from .records import definitions, image_path, load, reference, save
 
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -28,10 +34,10 @@ def source_images(folder):
     return directory, images
 
 
-def inspect_image(image, selected, config, session):
+def inspect_image(image, selected, config, session, stop):
     with Image.open(image) as frame:
         preview = ImageOps.exif_transpose(frame).convert("RGB")
-        preview.thumbnail((1600, 1600))
+        preview.thumbnail((1080, 1080))
         stream = io.BytesIO()
         preview.save(stream, "JPEG", quality=90)
     encoded = base64.b64encode(stream.getvalue()).decode("ascii")
@@ -40,11 +46,30 @@ def inspect_image(image, selected, config, session):
                                              "description": item["description"]} for item in selected], ensure_ascii=False)},
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + encoded}},
     ]}]
-    with session.post(config.endpoint, headers=config.headers,
-                      json={**config.extra_body, "model": config.model, "messages": messages}, timeout=(10, 90)) as response:
-        if not response.ok:
-            raise ValueError(f"模型请求失败（HTTP {response.status_code}）")
-        content = response.json()["choices"][0]["message"]["content"].strip()
+    with model_call(config) as trace:
+        for attempt in range(2):
+            stop.check()
+            with session.post(config.endpoint, headers=config.headers,
+                              json={**config.extra_body, "model": config.model, "messages": messages},
+                              timeout=(10, 90)) as response:
+                trace["http_status"] = response.status_code
+                if response.ok:
+                    body = response.json()
+                    break
+                if response.status_code != 429 or attempt:
+                    raise ValueError(f"模型请求失败（HTTP {response.status_code}）")
+                retry_after = response.headers.get("Retry-After", "")
+            event("审核请求限流", level=WARNING, http_status=429)
+            stop.delay(min(30, int(retry_after)) if retry_after.isascii() and retry_after.isdecimal()
+                       and len(retry_after) < 5 else 2)
+        trace["usage"] = token_usage(body)
+        content = body["choices"][0]["message"]["content"].strip()
+        issues = parse_issues(content, selected)
+        trace["issue_ids"] = [item["issue_id"] for item in issues]
+        return issues
+
+
+def parse_issues(content, selected):
     if content.startswith("```"):
         content = "\n".join(content.splitlines()[1:-1])
     result = json.loads(content)
@@ -61,56 +86,91 @@ def inspect_image(image, selected, config, session):
     return list(issues.values())
 
 
-def process(ref, report, items, config, progress, changed):
-    selected = definitions(report)
-    report["status"] = "running"
-    save(ref, report)
-    with requests.Session() as session:
-        for index, item in enumerate(items, 1):
-            progress(f"审核 {index}/{len(items)} · {Path(item['path']).name}")
-            try:
-                path = image_path(ref.manifest.parent, item)
-                if path is None or not path.is_file():
-                    raise ValueError("原图找不到")
-                issues = inspect_image(path, selected, config, session)
-                item.update(status="issue" if issues else "clear", issues=issues, error="")
-            except Exception as exc:
-                item.update(status="error", issues=[], error=str(exc))
-            save(ref, report)
-            changed(ref)
-    report["status"] = "partial" if any(item["status"] == "error" for item in report["images"]) else "completed"
-    save(ref, report)
-    changed(ref)
+def process(ref, report, items, config, progress, changed, *, concurrency=3, stop=None):
+    if type(concurrency) is not int or not 1 <= concurrency <= 8:
+        raise ValueError("审核并发数必须为 1–8")
+    app_directory = ref.manifest.parent
+    manifest = app_directory / "test.json"
+    try:
+        app = read(manifest) if manifest.is_file() else {}
+    except (OSError, ValueError):
+        app = {}
+    with log_context(review_id=report["id"], scope=report["scope"], app_dir=app_directory,
+                     run_id=app.get("run_id"), app=app.get("package"), model=config.model, secret=config.key):
+        event("截图审核开始", images=len(items), checks=len(definitions(report)), report=ref.manifest.name)
+        _process(ref, report, items, config, progress, changed, concurrency, stop or Cancellation())
+        event("截图审核结束", status=report["status"], images=len(items), report=ref.manifest.name)
     return ref
 
 
-def review(folder, selected, config, progress=print, changed=lambda _: None, *, batch_id=None, created=None, scope="app"):
+def _process(ref, report, items, config, progress, changed, concurrency, stop):
+    selected = definitions(report)
+    report["status"] = "running"
+    save(ref, report)
+    changed(ref)
+    pending = deque(items)
+    inflight = {}
+    processed = 0
+
+    def inspect(item):
+        with log_context(image=item["path"], purpose="截图审核"), requests.Session() as session:
+            path = image_path(ref.manifest.parent, item)
+            if path is None or not path.is_file():
+                raise ValueError("原图找不到")
+            return inspect_image(path, selected, config, session, stop)
+
+    try:
+        while pending or inflight:
+            stop.check()
+            while pending and len(inflight) < concurrency:
+                stop.check()
+                item = pending.popleft()
+                inflight[background_call(lambda row=item: inspect(row))] = item
+            ready, _ = wait(inflight, timeout=0.05, return_when=FIRST_COMPLETED)
+            for future in ready:
+                stop.check()
+                item = inflight.pop(future)
+                with log_context(image=item["path"], purpose="截图审核"):
+                    try:
+                        issues = future.result()
+                        item.update(status="issue" if issues else "clear", issues=issues, error="")
+                        event("图片审核结果", status=item["status"], issues=issues)
+                    except Cancelled:
+                        raise
+                    except Exception as exc:
+                        item.update(status="error", issues=[], error=str(exc))
+                        event("图片审核失败", level=WARNING, reason=str(exc), exc_info=True)
+                processed += 1
+                progress(f"审核 {processed}/{len(items)} · {Path(item['path']).name}")
+                save(ref, report)
+                changed(ref)
+    except Cancelled:
+        report["status"] = "stopped"
+    else:
+        report["status"] = "partial" if any(item["status"] == "error" for item in report["images"]) else "completed"
+    save(ref, report)
+    changed(ref)
+
+
+def prepare_review(folder, selected, config, *, batch_id=None, created=None, scope="app"):
     directory, images = source_images(Path(folder))
     if not images:
         raise ValueError("目录中没有可审核的图片")
-    report = vars(ReviewBatch(batch_id or uid(), created or now(), config.model, selected, images, scope))
+    report = vars(ReviewBatch(batch_id or uid(), created or now("microseconds"), config.model, selected, images, scope))
     report.update(model_profile=config.profile_id, model_label=config.name)
-    ref = reference(directory, report)
-    return process(ref, report, images, config, progress, changed)
+    return reference(directory, report), report
 
 
-def review_many(folders, selected, config, batch_id, created, scope, progress, changed):
-    failures = []
-    for number, folder in enumerate(folders, 1):
-        try:
-            def update(message):
-                progress(f"App {number}/{len(folders)} · {folder.parent.name} · {message}")
-            review(folder, selected, config, update, changed, batch_id=batch_id, created=created, scope=scope)
-        except (OSError, ValueError) as error:
-            failures.append(f"{folder.parent.name}：{error}")
-    return failures
+def review(folder, selected, config, progress=print, changed=lambda _: None, *, concurrency=3):
+    ref, report = prepare_review(folder, selected, config)
+    return process(ref, report, report["images"], config, progress, changed, concurrency=concurrency)
 
 
-def retry(ref, image_id, config, progress, changed):
+def retry(ref, image_id, config, progress, changed, *, concurrency=3, stop=None):
     report = load(ref)
     if config.model != report["model"] or (report.get("model_profile") and config.profile_id != report["model_profile"]):
         raise ValueError("请选择本批使用的模型，或者使用当前模型发起复审。")
     item = next(item for item in report["images"] if item["path"] == image_id)
     if item["status"] != "error":
         raise ValueError("仅审核失败的图片可以重试")
-    return process(ref, report, [item], config, progress, changed)
+    return process(ref, report, [item], config, progress, changed, concurrency=concurrency, stop=stop)

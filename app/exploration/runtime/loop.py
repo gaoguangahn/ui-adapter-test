@@ -6,12 +6,11 @@ import time
 from dataclasses import replace
 from typing import Protocol
 
+from ...diagnostics import event, log_context
+from ...tasks import Cancellation, Cancelled
 from .contracts import AgentError, AgentResult, ModelTurn, Tool, ToolResult
-from .conversation import Conversation, encode, user_message
+from .conversation import Conversation, user_message
 from .progress import recorded_progress
-
-
-logger = logging.getLogger(__name__)
 
 
 class Model(Protocol):
@@ -40,6 +39,7 @@ class AgentLoop:
         deadline: float,
         final_summary_timeout: float | None = None,
         observation_labels: dict[str, str] | None = None,
+        cancellation: Cancellation | None = None,
     ) -> AgentResult:
         started = time.monotonic()
         turns = []
@@ -50,8 +50,14 @@ class AgentLoop:
         def stop(reason: str) -> AgentResult:
             if final_summary_timeout is None:
                 return result("blocked", reason)
-            summary = self._summarize_stop(history, definitions, summary_prompt, final_summary_timeout, turns)
+            try:
+                summary = self._summarize_stop(history, definitions, summary_prompt, final_summary_timeout, turns)
+            except Cancelled:
+                return stopped()
             return result("blocked", summary or recorded_progress(initial.data, turns), stop_reason=reason)
+
+        def stopped() -> AgentResult:
+            return result("stopped", recorded_progress(initial.data, turns), stop_reason="用户停止测试")
 
         def finish(status: str, summary: str) -> ToolResult:
             return ToolResult({"status": status, "reason": summary})
@@ -81,6 +87,8 @@ class AgentLoop:
         repeat = 0
         previous = None
         for step in range(1, max_turns + 1):
+            if cancellation and cancellation.requested:
+                return stopped()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return stop("AI 任务超时")
@@ -90,19 +98,22 @@ class AgentLoop:
             # 最后一次调用留给执行模型判断目标是否已完成。
             summarize = summary_interval > 0 and segment_turns == summary_interval and step < max_turns
             try:
-                if summarize:
-                    record["kind"] = "summary"
-                    turn = self.model.complete(
-                        history.summary_request(summary_prompt), definitions, timeout=remaining, tool_choice="none",
-                    )
-                else:
-                    turn = self.model.complete(history.messages, definitions, timeout=remaining)
+                with log_context(step=step, purpose="进度摘要" if summarize else "操作决策"):
+                    if summarize:
+                        record["kind"] = "summary"
+                        turn = self.model.complete(
+                            history.summary_request(summary_prompt), definitions, timeout=remaining, tool_choice="none",
+                        )
+                    else:
+                        turn = self.model.complete(history.messages, definitions, timeout=remaining)
+            except Cancelled:
+                return stopped()
             except AgentError as exc:
                 record.update(model_s=time.monotonic() - requested, error=str(exc))
                 return stop("AI 任务超时" if time.monotonic() >= deadline else str(exc))
             record.update(usage=turn.usage, model_s=time.monotonic() - requested)
-            if logger.isEnabledFor(logging.DEBUG) and turn.text:
-                logger.debug("步骤 %d | 模型说明 | %s", step, turn.text)
+            if cancellation and cancellation.requested:
+                return stopped()
             if time.monotonic() >= deadline:
                 return stop("AI 任务超时")
             if summarize:
@@ -112,13 +123,14 @@ class AgentLoop:
                     history.start_segment(summary)
                 else:
                     record["error"] = "模型未返回进度摘要"
+                    event("进度摘要缺失", level=logging.WARNING, step=step)
                 segment_turns = 0
                 continue
             calls = turn.message.get("tool_calls") or []
             if not _can_answer(calls):
                 # 没有可配对的调用 ID 时，追加纠正提示，设备不发生动作。
                 record["error"] = "模型没有返回可配对的工具调用"
-                logger.debug("步骤 %d | %s", step, record["error"])
+                event("模型工具调用无效", level=logging.WARNING, step=step, reason=record["error"])
                 history.messages.append(user_message("请使用工具调用，每轮只返回一个工具。"))
                 continue
             history.messages.append(turn.message)
@@ -127,7 +139,7 @@ class AgentLoop:
                 for call in calls:
                     function = call.get("function")
                     name = function.get("name") if isinstance(function, dict) else None
-                    logger.debug("步骤 %d | 未执行工具 %s | %s", step, name, record["error"])
+                    event("模型工具调用无效", level=logging.WARNING, step=step, tool=name, reason=record["error"])
                     history.append_result(call["id"], ToolResult({"ok": False, "reason": "本轮未执行；请每轮只调用一个工具"}))
                 continue
 
@@ -144,26 +156,42 @@ class AgentLoop:
                 tools[name].validate(arguments)
             except (KeyError, TypeError, ValueError) as exc:
                 output = ToolResult({"ok": False, "reason": f"工具参数无效：{exc}"})
-                logger.debug("步骤 %d | 未执行工具 %s | %s", step, record.get("tool"), output.data["reason"])
+                event("模型工具调用无效", level=logging.WARNING, step=step,
+                      tool=record.get("tool"), reason=output.data["reason"])
             else:
+                latest = history.latest.data
+                observation = latest.get("observation", latest)
                 if observation_labels and (label := arguments.pop("observation_label", None)) is not None:
-                    latest = history.latest.data
-                    observation = latest.get("observation", latest)
                     record["observation_label"] = {"observation_id": observation["observation_id"], "label": label}
                 record["arguments"] = arguments
-                if logger.isEnabledFor(logging.DEBUG):
-                    log_args = arguments
-                    if isinstance(arguments.get("text"), str):
-                        log_args = arguments | {"text": f"<{len(arguments['text'])} 个字符>"}
-                    logger.debug("步骤 %d | 调用工具 %s | %s", step, name, encode(log_args))
+                log_args = {key: value for key, value in arguments.items() if key != "text"}
+                if "text" in arguments:
+                    log_args["text_length"] = len(arguments["text"])
+                target = arguments.get("target")
+                control = next((entry for entry in observation.get("controls", ())
+                                if entry.split(" | ", 1)[0] == target), None) if target else None
+                event("执行工具", step=step, tool=name, args=log_args, control=control,
+                      label=record.get("observation_label"))
                 try:
-                    output = tools[name].run(**arguments)
+                    with log_context(step=step):
+                        if cancellation:
+                            cancellation.check()
+                        output = tools[name].run(**arguments)
+                except Cancelled:
+                    return stopped()
                 except AgentError as exc:
                     record["error"] = str(exc)
+                    event("设备工具失败", level=logging.WARNING, step=step, tool=name, reason=str(exc))
                     history.append_result(call["id"], ToolResult({"executed": "unknown", "reason": str(exc)}))
                     return stop(str(exc))
                 history.latest = output
                 segment_turns += 1
+                observation = output.data.get("observation", output.data)
+                event("工具结果", level=logging.WARNING if output.data.get("ok") is False else logging.INFO,
+                      step=step, tool=name, observation=observation.get("observation_id"),
+                      activity=observation.get("activity"),
+                      result={key: output.data[key] for key in ("executed", "ok", "semantic_changed", "status", "reason")
+                              if key in output.data})
 
             record.update(result=output.data, image_bytes=len(output.image or b""))
             if record.get("tool") == "finish" and "status" in output.data:
@@ -187,10 +215,11 @@ class AgentLoop:
         turns.append(record)
         requested = time.monotonic()
         try:
-            turn = self.model.complete(
-                history.final_summary_request("当前任务已停止。请总结本次探索的实际进度。\n" + prompt),
-                definitions, timeout=timeout, tool_choice="none",
-            )
+            with log_context(step=len(turns), purpose="交接摘要"):
+                turn = self.model.complete(
+                    history.final_summary_request("当前任务已停止。请总结本次探索的实际进度。\n" + prompt),
+                    definitions, timeout=timeout, tool_choice="none",
+                )
         except AgentError as exc:
             record["error"] = str(exc)
             return ""

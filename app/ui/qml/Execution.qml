@@ -195,7 +195,15 @@ Item {
                     onActivated: desktop.chooseDevice(currentValue)
                 }
                 ToolAction { text: "↻"; quiet: true; Accessible.name: "刷新设备"; enabled: !page.view.scanning; onClicked: desktop.refreshDevices() }
-                ToolAction { objectName: "startRun"; Layout.preferredWidth: 158; Layout.preferredHeight: 44; text: page.view.executionBusy ? "正在测试…" : "开始测试"; glyph: page.view.executionBusy ? "" : "play"; primary: true; enabled: !page.view.executionBusy && !!page.view.serial && page.view.selectedCount > 0; onClicked: page.nameRun() }
+                ToolAction {
+                    objectName: "startRun"; Layout.preferredWidth: 158; Layout.preferredHeight: 44
+                    text: page.view.executionStopping ? "正在停止…" : page.view.executionBusy ? "停止测试" : "开始测试"
+                    glyph: page.view.executionBusy ? "" : "play"
+                    primary: true; danger: page.view.executionBusy
+                    enabled: !page.view.closing && (page.view.executionBusy ? !page.view.executionStopping :
+                                                     !!page.view.serial && page.view.selectedCount > 0)
+                    onClicked: page.view.executionBusy ? desktop.stopRun() : page.nameRun()
+                }
             }
         }
     }

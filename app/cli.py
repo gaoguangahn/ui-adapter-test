@@ -2,10 +2,12 @@ import argparse
 import getpass
 import json
 import sys
+from logging import WARNING
 from pathlib import Path
 
+from .diagnostics import configure_logs, event
 from .model.profiles import ModelProfiles
-from .storage.locations import Locations, prepare_results
+from .storage.locations import Locations, prepare_results, program_directory
 
 
 def main(argv=None):
@@ -24,6 +26,8 @@ def main(argv=None):
         action.add_argument("--model", help="已保存的模型配置名称")
         action.add_argument("--ask-key", action="store_true", help="交互输入 Key")
     args = parser.parse_args(argv)
+    configure_logs(program_directory() / "logs")
+    event("程序启动", command=args.command or "desktop")
     if args.command is None:
         from .ui.quick import launch
         return launch()
@@ -60,9 +64,11 @@ def main(argv=None):
                 if len(matches) != 1:
                     raise ValueError(f"请提供可唯一匹配的问题名称或 ID：{name}")
                 selected[matches[0]["id"]] = matches[0]
-            ref = review(args.folder, list(selected.values()), config)
+            ref = review(args.folder, list(selected.values()), config,
+                         concurrency=locations.settings["review_concurrency"])
             print(ref.manifest)
             return 0 if load(ref)["status"] == "completed" else 1
     except (OSError, ValueError) as error:
+        event("命令执行失败", level=WARNING, command=args.command, error_type=type(error).__name__)
         print(error, file=sys.stderr)
         return 1

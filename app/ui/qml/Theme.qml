@@ -15,4 +15,5 @@ QtObject {
     readonly property color softBlue: "#dce7ff"
     readonly property color hover: "#f0f3f8"
     readonly property int radius: 8
+    readonly property int thumbnailSize: 120
 }

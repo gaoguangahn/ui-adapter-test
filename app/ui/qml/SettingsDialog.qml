@@ -14,10 +14,11 @@ EditorDialog {
     function show(state) {
         selectedId = state.model
         output.text = state.defaultOutput
+        reviewConcurrency.value = state.reviewConcurrency
         open()
     }
 
-    onSaveRequested: if (desktop.saveSettings(output.text)) close()
+    onSaveRequested: if (desktop.saveSettings(output.text, reviewConcurrency.value)) close()
     FolderDialog {
         id: directoryPicker
         title: "选择默认保存位置"
@@ -106,6 +107,17 @@ EditorDialog {
             }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
+        RowLayout {
+            Layout.fillWidth: true
+            Label { text: "审核并发数"; font.pixelSize: 17; font.weight: Font.DemiBold; color: Theme.ink }
+            Item { Layout.fillWidth: true }
+            SpinBox {
+                id: reviewConcurrency
+                objectName: "reviewConcurrency"
+                from: 1; to: 8; value: 3
+                Accessible.name: "审核并发数"
+            }
+        }
         Label { text: "结果保存位置"; font.pixelSize: 17; font.weight: Font.DemiBold; color: Theme.ink }
         RowLayout {
             Layout.fillWidth: true

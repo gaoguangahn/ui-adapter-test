@@ -15,12 +15,16 @@ ApplicationWindow {
     visible: true
     title: "适配测试"
     color: Theme.surface
-    onClosing: close => { close.accepted = desktop.canClose() }
+    onClosing: close => {
+        close.accepted = desktop.canClose()
+        if (!close.accepted && !exitPrompt.visible) exitPrompt.open()
+    }
     Component.onCompleted: desktop.refreshDevices()
 
     Connections {
         target: desktop
         function onNotification(message) { notice.text = message; notice.open() }
+        function onReadyToClose() { root.close() }
     }
 
     header: Rectangle {
@@ -117,6 +121,26 @@ ApplicationWindow {
     RunNameDialog { id: runName; anchors.centerIn: parent }
     IssuePicker { id: issuePicker; anchors.centerIn: parent; definitions: root.view.issueDefinitions }
     SettingsDialog { id: settings; anchors.centerIn: parent }
+    EditorDialog {
+        id: exitPrompt
+        objectName: "exitPrompt"
+        anchors.centerIn: parent
+        width: 480
+        title: "退出适配测试"
+        cancelText: "继续运行"
+        actionText: root.view.closing ? "正在收尾…" : "停止并退出"
+        actionDanger: true
+        actionEnabled: !root.view.closing
+        cancelEnabled: !root.view.closing
+        closePolicy: root.view.closing ? Popup.NoAutoClose : Popup.CloseOnEscape
+        onSaveRequested: desktop.stopAndClose()
+        contentItem: Label {
+            text: root.view.closing ? "正在保存本地结果，完成后将自动关闭。" :
+                                      "退出会停止当前测试和审核，已保存的结果会保留。"
+            wrapMode: Text.Wrap
+            color: Theme.ink
+        }
+    }
     Dialog {
         id: notice
         anchors.centerIn: parent

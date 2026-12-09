@@ -5,22 +5,40 @@ from __future__ import annotations
 import requests
 
 from .settings import ModelConfig
+from .trace import model_call, token_usage
 from ..exploration.runtime.contracts import AgentError, ModelTurn
+from ..tasks import background_call
 
 
 class ChatModel:
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, stop=None):
         self.config = config
+        self.stop = stop
         self._session = requests.Session()
+        self._pending = None
 
     def __enter__(self) -> ChatModel:
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        self._session.close()
+        if self._pending is None:
+            self._session.close()
+        else:
+            self._pending.add_done_callback(lambda _: self._session.close())
 
     def complete(self, messages: list[dict], tools: list[dict], *, timeout: float,
                  tool_choice: str | None = None) -> ModelTurn:
+        def request():
+            with model_call(self.config) as trace:
+                return self._complete(messages, tools, timeout, tool_choice, trace)
+
+        if self.stop is None:
+            return request()
+        self.stop.check()
+        self._pending = background_call(request)
+        return self.stop.result(self._pending)
+
+    def _complete(self, messages, tools, timeout, tool_choice, trace):
         payload = {
             **self.config.extra_body,
             "model": self.config.model,
@@ -33,6 +51,7 @@ class ChatModel:
             with self._session.post(
                 self.config.endpoint, json=payload, headers=self.config.headers, timeout=timeout
             ) as response:
+                trace["http_status"] = response.status_code
                 response.raise_for_status()
                 body = response.json()
             raw = body["choices"][0]["message"]
@@ -49,15 +68,8 @@ class ChatModel:
         except (KeyError, IndexError, TypeError, ValueError):
             raise AgentError(f"模型 {self.config.name} 响应格式无效") from None
 
-        usage = body.get("usage") or {}
-        details = usage.get("prompt_tokens_details") or {}
-        return ModelTurn(message, {
-            name: value
-            for name, value in {
-                "input_tokens": usage.get("prompt_tokens"),
-                "output_tokens": usage.get("completion_tokens"),
-                "cached_tokens": details.get("cached_tokens", usage.get("cached_tokens")),
-                "cache_write_tokens": details.get("cache_creation_input_tokens"),
-            }.items()
-            if type(value) is int
-        })
+        usage = token_usage(body)
+        trace.update(usage=usage, has_tool_calls=bool(message.get("tool_calls")))
+        if isinstance(message.get("content"), str) and message["content"]:
+            trace["text"] = message["content"]
+        return ModelTurn(message, usage)

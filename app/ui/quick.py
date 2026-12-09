@@ -1,23 +1,27 @@
 import json
 from collections import deque
 from dataclasses import asdict
+from logging import ERROR
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, Property, QThread, QUrl, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Property, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QFont, QGuiApplication, QIcon
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 
 from ..devices.adb import discover
+from ..diagnostics import event, log_context
 from ..execution.runner import execute
 from ..model.client import ChatModel
 from ..model.profiles import DEFAULT, ModelProfile, ModelProfiles
+from ..review.jobs import ReviewJob, stop_queued
 from ..review.records import load, save
-from ..review.service import review_many, retry
+from ..review.service import prepare_review
 from ..storage.files import now, uid
 from ..storage.issues import IssueStore
 from ..storage.locations import Locations, prepare_results, program_directory
 from ..storage.plans import SceneStore
+from ..tasks import Cancellation, Cancelled, background_call
 from .results_state import ResultsState
 
 
@@ -34,7 +38,10 @@ class Job(QThread):
     def run(self):
         try:
             result = self.task(self.progress.emit, self.update.emit)
+        except Cancelled:
+            pass
         except Exception as exc:
+            event("后台任务异常", level=ERROR, error_type=type(exc).__name__, exc_info=True)
             self.failure.emit(str(exc))
         else:
             self.result.emit(result)
@@ -42,7 +49,10 @@ class Job(QThread):
 
 class Desktop(QObject):
     changed = Signal()
+    thumbnailsChanged = Signal()
+    selectedImageChanged = Signal()
     notification = Signal(str)
+    readyToClose = Signal()
 
     def __init__(self):
         super().__init__()
@@ -65,16 +75,60 @@ class Desktop(QObject):
         self.serial = ""
         self.automatic = self.locations.settings["automatic_review"]
         self.results = ResultsState()
+        self._published_images = None
+        self._thumbnail_rows = []
+        self._selected_image = {}
+        self.changed.connect(self.update_result_images)
         self.execution_job = None
         self.discovery_job = None
         self.review_job = None
+        self.active_review = None
+        self.execution_stop = None
+        self.active_run = ""
+        self.auto_stopped = False
+        self.closing = False
         self.queue = deque()
         self.execution_message = ""
         self.review_message = ""
+        self.pending_review_directories = set()
+        self.review_refresh_timer = QTimer(self)
+        self.review_refresh_timer.setSingleShot(True)
+        self.review_refresh_timer.setInterval(60)
+        self.review_refresh_timer.timeout.connect(self.flush_review_updates)
+
+    @Property("QVariantList", notify=thumbnailsChanged)
+    def thumbnails(self):
+        return self._thumbnail_rows
+
+    @Property("QVariantMap", notify=selectedImageChanged)
+    def selectedImage(self):
+        return self._selected_image
+
+    @Slot()
+    def update_result_images(self):
+        rows = self.results.image_rows()
+        if rows is not self._published_images:
+            self._published_images = rows
+            fields = ("key", "group", "groupStart", "original", "url")
+            thumbnails = [{field: row[field] for field in fields} for row in rows]
+            if thumbnails != self._thumbnail_rows:
+                self._thumbnail_rows = thumbnails
+                self.thumbnailsChanged.emit()
+        self.update_selected_image()
+
+    def update_selected_image(self):
+        selected = self.results.select_image()
+        if selected != self._selected_image:
+            self._selected_image = selected
+            self.selectedImageChanged.emit()
 
     @Property("QVariantMap", notify=changed)
     def state(self):
         scene = next((item for item in self.scenes if item["id"] == self.scene_id), {})
+        key = self.results.run_key
+        current_tasks = self.reviews_for(key)
+        auto_pending = self.execution_job and self.active_run == key and bool(key) and self.auto_details[0] and not self.auto_stopped
+        active_run = self.active_run if self.execution_job else ""
         return {
             "models": [asdict(profile) | {"has_key": self.models.has_key(profile.id),
                                          "removable": profile.id != DEFAULT.id} for profile in self.models.items],
@@ -86,8 +140,14 @@ class Desktop(QObject):
             "devices": self.device_list, "serial": self.serial, "scanning": self.discovery_job is not None,
             "automatic": self.automatic, "defaultOutput": str(self.locations.default_results),
             "executionBusy": self.execution_job is not None, "executionMessage": self.execution_message,
-            "results": self.results.view(),
-            "reviewBusy": self.review_job is not None, "reviewMessage": self.review_message,
+            "results": self.results.view(self.review_work(), active_run),
+            "reviewConcurrency": self.locations.settings["review_concurrency"],
+            "executionStopping": bool(self.execution_job and self.execution_stop.requested),
+            "reviewingRun": bool(current_tasks or auto_pending),
+            "reviewStopping": any(task.stop.requested for task in current_tasks),
+            "closing": self.closing,
+            "reviewBusy": self.review_job is not None,
+            "reviewMessage": self.review_message if self.active_review and self.active_review.run_key == key else "",
         }
 
     def selected_issues(self, identifiers):
@@ -193,7 +253,7 @@ class Desktop(QObject):
 
     @Slot(str)
     def testModel(self, identifier):
-        if self.model_job or not (profile := self.models.find(identifier)):
+        if self.closing or self.model_job or not (profile := self.models.find(identifier)):
             return
         try:
             config = self.models.config(profile)
@@ -201,8 +261,10 @@ class Desktop(QObject):
             self.notification.emit(str(error))
             return
 
+        self.probe_stop = Cancellation()
+
         def probe(*_):
-            with ChatModel(config) as client:
+            with log_context(purpose="测试连接"), ChatModel(config, self.probe_stop) as client:
                 client.complete([{"role": "user", "content": "请只回复 OK。"}], [], timeout=(8, 20))
             return f"「{profile.label}」文本接口连接成功。"
 
@@ -222,9 +284,11 @@ class Desktop(QObject):
         self.model_job.deleteLater()
         self.model_job = None
         self.changed.emit()
+        self.maybe_close()
 
     @Slot(str, result=bool)
-    def saveSettings(self, directory):
+    @Slot(str, int, result=bool)
+    def saveSettings(self, directory, concurrency=None):
         previous_output = self.locations.default_results
         output = Path(directory) if directory else program_directory() / "data"
         if output != self.locations.default_results:
@@ -232,7 +296,13 @@ class Desktop(QObject):
             if output is None:
                 return False
         try:
-            self.locations.save(results="" if output == program_directory() / "data" else str(output))
+            changes = {"results": "" if output == program_directory() / "data" else str(output)}
+            if concurrency is not None:
+                if not 1 <= concurrency <= 8:
+                    self.notification.emit("审核并发数必须为 1–8。")
+                    return False
+                changes["review_concurrency"] = concurrency
+            self.locations.save(**changes)
         except OSError as exc:
             self.notification.emit(str(exc))
             return False
@@ -316,9 +386,10 @@ class Desktop(QObject):
 
     @Slot()
     def refreshDevices(self):
-        if self.discovery_job:
+        if self.closing or self.discovery_job:
             return
-        self.discovery_job = Job(self, lambda *_: discover())
+        self.discovery_stop = Cancellation()
+        self.discovery_job = Job(self, lambda *_: self.discovery_stop.result(background_call(discover)))
         self.discovery_job.result.connect(self.set_devices)
         self.discovery_job.failure.connect(self.notification)
         self.discovery_job.finished.connect(self.discovery_finished)
@@ -339,6 +410,7 @@ class Desktop(QObject):
         self.discovery_job.deleteLater()
         self.discovery_job = None
         self.changed.emit()
+        self.maybe_close()
 
     @Slot(str)
     def chooseDevice(self, serial):
@@ -358,7 +430,7 @@ class Desktop(QObject):
     @Slot(str, result=bool)
     def startRun(self, name):
         scenes = [s for s in self.scenes if s["id"] in self.selected]
-        if self.execution_job or not self.serial or not scenes:
+        if self.closing or self.execution_job or not self.serial or not scenes:
             return False
         selected = self.selected_issues(self.issue_ids) if self.automatic else []
         if self.automatic and not selected:
@@ -371,11 +443,16 @@ class Desktop(QObject):
         if results is None:
             return False
         serial = self.serial
-        self.auto_details = selected, config, uid(), now()
+        self.active_run = ""
+        self.auto_stopped = False
+        self.execution_stop = Cancellation()
+        self.auto_details = selected, config, uid(), now("microseconds"), self.locations.settings["review_concurrency"]
         self.execution_job = Job(self, lambda progress, updated: execute(
-            serial, scenes, config, results, progress, updated if selected else None, name=name))
+            serial, scenes, config, results, progress,
+            (lambda folder: updated(("auto", folder))) if selected else None,
+            name=name, stop=self.execution_stop, on_update=lambda update: updated(("results", update))))
         self.execution_job.progress.connect(self.set_execution_message)
-        self.execution_job.update.connect(self.schedule_automatic)
+        self.execution_job.update.connect(self.execution_update)
         self.execution_job.result.connect(self.run_done)
         self.execution_job.failure.connect(self.notification)
         self.execution_job.finished.connect(self.execution_finished)
@@ -389,10 +466,16 @@ class Desktop(QObject):
         self.execution_message = message
         self.changed.emit()
 
+    @Slot()
+    def stopRun(self):
+        if self.execution_job and not self.execution_stop.requested:
+            self.execution_stop.stop()
+            self.set_execution_message("正在停止测试…")
+
     @Slot(object)
     def run_done(self, outcome):
         self.results.refresh(self.locations.default_results)
-        statuses = {"completed": "测试完成", "partial": "部分目标受阻或失败", "error": "运行失败"}
+        statuses = {"completed": "测试完成", "partial": "部分目标受阻或失败", "error": "运行失败", "stopped": "测试已停止"}
         self.set_execution_message(statuses[outcome.status] + (f" · {outcome.error}" if outcome.error else ""))
 
     @Slot()
@@ -400,12 +483,18 @@ class Desktop(QObject):
         self.execution_job.deleteLater()
         self.execution_job = None
         self.changed.emit()
+        self.maybe_close()
 
     @Slot(object)
-    def schedule_automatic(self, folder):
-        selected, config, identifier, created = self.auto_details
-        self.queue.append(([folder], selected, config, identifier, created, "auto", None))
-        self.next_review()
+    def execution_update(self, update):
+        kind, data = update
+        if kind == "results":
+            root, _ = data
+            self.active_run = root.name
+            self.refreshResults()
+        elif not self.closing and not self.auto_stopped:
+            selected, config, identifier, created, concurrency = self.auto_details
+            self.enqueue_review(self.active_run, [data], selected, config, identifier, created, "auto", concurrency)
 
     @Slot()
     def refreshResults(self):
@@ -460,6 +549,16 @@ class Desktop(QObject):
         self.results.image_key = ""
         self.changed.emit()
 
+    @Slot(str, bool)
+    def checkReviewScope(self, identifier, selected):
+        keys = {app.key for app in self.results.apps_in_scope(identifier)
+                if self.results.eligible(app, self.active_run if self.execution_job else "")}
+        if selected:
+            self.results.checked.update(keys)
+        else:
+            self.results.checked.difference_update(keys)
+        self.changed.emit()
+
     @Slot(str)
     def selectAudit(self, identifier):
         self.results.audit_id, self.results.image_key = identifier, ""
@@ -473,44 +572,81 @@ class Desktop(QObject):
     @Slot(str)
     def selectImage(self, identifier):
         self.results.image_key = identifier
-        self.changed.emit()
+        self.update_selected_image()
 
     @Slot("QVariantList", result=bool)
     def startScopeReview(self, identifiers):
         selected = self.selected_issues(identifiers)
-        if self.review_job or not selected:
+        key = self.results.run_key
+        if self.closing or self.reviews_for(key) or not selected:
             return False
         config = self.checked_config()
         if config is None:
             return False
-        folders = [app.screenshots for app in self.results.apps() if app.images and app.status != "running"]
+        folders = [app.screenshots for app in self.results.review_apps(self.active_run if self.execution_job else "")]
         if not folders:
             self.notification.emit("所选范围没有可审核的截图。")
             return False
-        run = self.results.run
-        if run.id == "external":
-            scope = "folder"
-        elif not self.results.scope:
-            scope = "run"
-        elif self.results.scope.startswith("scene:"):
-            scope = "scene"
-        else:
-            scope = "app"
-        self.queue.append((folders, selected, config, uid(), now(), scope, run.id))
+        scope = "folder" if self.results.run.id == "external" else "selected"
+        return self.enqueue_review(key, folders, selected, config, uid(), now("microseconds"), scope,
+                                   self.locations.settings["review_concurrency"])
+
+    def enqueue_review(self, key, folders, selected, config, identifier, created, scope, concurrency):
+        refs = []
+        for folder in folders:
+            try:
+                ref, report = prepare_review(folder, selected, config, batch_id=identifier, created=created, scope=scope)
+                save(ref, report)
+                refs.append(ref)
+                self.results.refresh_app(ref.manifest.parent)
+            except (OSError, ValueError) as error:
+                self.notification.emit(str(error))
+        if not refs:
+            return False
+        self.queue.append(ReviewJob(key, refs, config, concurrency))
         self.next_review()
+        self.changed.emit()
         return True
 
-    def next_review(self):
-        if self.review_job or not self.queue:
-            return
-        folders, selected, config, identifier, created, scope, follow = self.queue.popleft()
-        self.start_review_job(lambda progress, changed: review_many(
-            folders, selected, config, identifier, created, scope, progress, changed), follow, identifier)
+    def reviews_for(self, key):
+        tasks = ([self.active_review] if self.active_review else []) + list(self.queue)
+        return [task for task in tasks if task.run_key == key]
 
-    def start_review_job(self, task, follow, identifier):
-        self.follow_run, self.active_audit = follow, identifier
-        self.review_job = Job(self, task)
-        self.review_job.progress.connect(self.set_review_message)
+    def review_work(self):
+        tasks = list(self.queue)
+        if self.active_review:
+            tasks.append(self.active_review)
+        return {str(ref.manifest.parent): (ref.batch_id, task.stop.requested)
+                for task in tasks for ref in task.refs}
+
+    @Slot()
+    def stopReview(self):
+        key = self.results.run_key
+        if key and key == self.active_run and self.execution_job:
+            self.auto_stopped = True
+        self.cancel_reviews(key)
+        self.changed.emit()
+
+    def cancel_reviews(self, key=None):
+        if self.active_review and (key is None or self.active_review.run_key == key):
+            self.active_review.stop.stop()
+        for task in tuple(self.queue):
+            if key is None or task.run_key == key:
+                self.queue.remove(task)
+                for ref in task.refs:
+                    try:
+                        stop_queued(ref)
+                        self.results.refresh_app(ref.manifest.parent)
+                    except OSError as error:
+                        self.notification.emit(str(error))
+        self.results.refresh(self.locations.default_results)
+
+    def next_review(self):
+        if self.closing or self.review_job or not self.queue:
+            return
+        self.active_review = self.queue.popleft()
+        self.review_job = Job(self, self.active_review.run)
+        self.review_job.progress.connect(self.queue_review_message)
         self.review_job.update.connect(self.show_review_update)
         self.review_job.result.connect(self.review_done)
         self.review_job.failure.connect(self.set_review_message)
@@ -524,39 +660,60 @@ class Desktop(QObject):
         self.review_message = message
         self.changed.emit()
 
+    @Slot(str)
+    def queue_review_message(self, message):
+        self.review_message = message
+        self.schedule_review_refresh()
+
+    def schedule_review_refresh(self):
+        if not self.review_refresh_timer.isActive():
+            self.review_refresh_timer.start()
+
     @Slot(object)
     def show_review_update(self, ref):
-        self.results.refresh_app(ref.manifest.parent)
-        if self.results.run and self.results.run.id == self.follow_run:
-            if self.active_audit in {item["id"] for item in self.results.audit_rows()}:
-                self.results.audit_id = self.active_audit
-        self.changed.emit()
+        self.pending_review_directories.add(ref.manifest.parent)
+        self.schedule_review_refresh()
+
+    @Slot()
+    def flush_review_updates(self, notify=True):
+        self.review_refresh_timer.stop()
+        for directory in self.pending_review_directories:
+            self.results.refresh_app(directory)
+        self.pending_review_directories.clear()
+        if notify:
+            self.changed.emit()
 
     @Slot(object)
     def review_done(self, result):
+        self.flush_review_updates(False)
         self.results.refresh(self.locations.default_results)
         if isinstance(result, list) and result:
             self.set_review_message("审核结束 · " + "；".join(result))
+        elif self.active_review.stop.requested:
+            self.set_review_message("审核已停止")
         else:
             self.set_review_message("审核结束")
 
     @Slot()
     def review_finished(self):
+        self.flush_review_updates(False)
         self.review_job.deleteLater()
         self.review_job = None
+        self.active_review = None
         self.next_review()
         self.changed.emit()
+        self.maybe_close()
 
     @Slot()
     def retryImage(self):
-        if self.review_job or not (selection := self.results.image_reference()):
+        if self.closing or self.review_job or not (selection := self.results.image_reference()):
             return
         ref, path = selection
         config = self.checked_config()
         if config is None:
             return
-        self.start_review_job(lambda progress, changed: retry(ref, path, config, progress, changed),
-                              self.results.run.id, ref.batch_id)
+        self.queue.append(ReviewJob(self.results.run_key, [ref], config, 1, retry_image=path))
+        self.next_review()
 
     @Slot(str)
     def decision(self, status):
@@ -577,10 +734,23 @@ class Desktop(QObject):
 
     @Slot(result=bool)
     def canClose(self):
-        if self.execution_job or self.review_job or self.discovery_job or self.model_job:
-            self.notification.emit("还有任务正在运行，请等待结束。")
-            return False
-        return True
+        return not (self.execution_job or self.review_job or self.discovery_job or self.model_job or self.queue)
+
+    @Slot()
+    def stopAndClose(self):
+        self.closing = True
+        self.stopRun()
+        self.cancel_reviews()
+        if self.discovery_job:
+            self.discovery_stop.stop()
+        if self.model_job:
+            self.probe_stop.stop()
+        self.changed.emit()
+        self.maybe_close()
+
+    def maybe_close(self):
+        if self.closing and self.canClose():
+            self.readyToClose.emit()
 
 
 def create_window(controller):

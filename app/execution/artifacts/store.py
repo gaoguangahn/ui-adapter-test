@@ -1,9 +1,11 @@
 """在本轮采集截图，并在用例结束后归档有效图和无效图。"""
 
 from hashlib import sha256
+from logging import WARNING
 from pathlib import Path
 from uuid import uuid4
 
+from ...diagnostics import event, log_context
 from ...exploration.observation import Screen
 from ...storage.files import atomic_write_json, now
 from ...storage.schemas import AppTestResult
@@ -28,6 +30,7 @@ class InspectionArtifacts:
         observation = screen.describe() | {"screen_size": screen.size}
         if image is None:
             observation["screenshot_error"] = error
+            event("截图采集失败", level=WARNING, observation=screen.id, reason=error)
         else:
             self._staging.mkdir(exist_ok=True)
             pending = self._staging / f"{index + 1}_{screen.id}.jpg"
@@ -39,10 +42,12 @@ class InspectionArtifacts:
     def archive(self) -> None:
         for directory in self._archive_dirs.values():
             directory.mkdir(exist_ok=True)
-        for goal, screenshots in zip(self.goals, self._screenshots):
-            self._archive_goal(goal["turns"], screenshots)
+        for index, (goal, screenshots) in enumerate(zip(self.goals, self._screenshots), 1):
+            with log_context(goal=index):
+                self._archive_goal(goal["turns"], screenshots)
         if self._staging.exists():
             self._staging.rmdir()
+        event("截图归档完成", saved=self._counts["valid"], excluded=self._counts["invalid"])
 
     def _archive_goal(self, turns: list[dict], screenshots: list[tuple[dict, Path]]) -> None:
         labels = {}
@@ -98,6 +103,8 @@ class InspectionArtifacts:
         pending.replace(destination)
         path = destination.relative_to(self.case_dir).as_posix()
         observation.update(screenshot=path, screenshot_status=status, screenshot_reason=reason)
+        event("截图归档", observation=observation["observation_id"], image=path, status=status,
+              reason=reason, representative=observation.get("duplicate_of"))
         return path
 
     def save(self) -> None:

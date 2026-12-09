@@ -7,6 +7,7 @@ class AppSettings:
     results: str = ""
     model: str = ""
     automatic_review: bool = False
+    review_concurrency: int = 3
     review_issue_ids: list[str] = field(default_factory=list)
 
 

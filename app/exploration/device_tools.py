@@ -52,11 +52,12 @@ ObservationCallback = Callable[[Screen, bytes | None, str | None], None]
 class DeviceTools:
     def __init__(self, device: AdbDriver, *, vision: bool = False,
                  on_action: Callable[[DeviceAction], None] | None = None,
-                 on_observation: ObservationCallback | None = None):
+                 on_observation: ObservationCallback | None = None, stop=None):
         self.device = device
         self.vision = vision
         self.on_action = on_action
         self.on_observation = on_observation
+        self.stop = stop
         self.revision = 0
         self.images = 0
         self.current: Screen | None = None
@@ -97,7 +98,7 @@ class DeviceTools:
         return self._observe_image(self.current, data, send_image=send_image)
 
     def wait(self, seconds: int = 1) -> ToolResult:
-        time.sleep(seconds)
+        (self.stop.delay if self.stop else time.sleep)(seconds)
         return self.observe()
 
     def take_picture(self) -> ToolResult:

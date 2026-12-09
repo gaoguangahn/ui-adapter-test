@@ -24,7 +24,7 @@ class AppResult:
     def report(self, batch_id=""):
         if batch_id:
             return next((item for item in self.reviews if item["id"] == batch_id), None)
-        return next((item for item in self.reviews if item["status"] in ("completed", "partial")), None)
+        return self.reviews[0] if self.reviews else None
 
     def refresh(self):
         self.reviews = reports(self.directory)
@@ -38,6 +38,7 @@ class TestResult:
     apps: list[AppResult] = field(default_factory=list)
     name: str = ""
     directory: Path | None = None
+    status: str = ""
 
     @property
     def scenes(self):
@@ -60,7 +61,7 @@ def scan_results(root: Path) -> list[TestResult]:
         try:
             data = read(marker)
             batch = TestResult(directory.name, data["started"], data["serial"],
-                               name=directory.name, directory=directory)
+                               name=directory.name, directory=directory, status=data.get("status", ""))
         except (OSError, ValueError, KeyError):
             continue
         for manifest in sorted(directory.glob("*/*/test.json")):
@@ -86,15 +87,3 @@ def scan_results(root: Path) -> list[TestResult]:
 
 def issue(item):
     return item["status"] == "issue" and item.get("decision") != "false_positive"
-
-
-def app_label(app, batch_id=""):
-    record = app.report(batch_id)
-    if not record:
-        return "未审核"
-    total = sum(issue(item) for item in record["images"])
-    if record["status"] == "running":
-        return "审核中"
-    if record["status"] == "partial":
-        return f"{total} 张问题图 · 部分失败" if total else "部分失败"
-    return f"{total} 张问题图" if total else "未发现问题"

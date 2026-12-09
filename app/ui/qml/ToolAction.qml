@@ -5,6 +5,7 @@ Button {
     id: control
     property bool primary: false
     property bool quiet: false
+    property bool danger: false
     property string glyph: ""
     implicitHeight: 38
     leftPadding: 14
@@ -31,7 +32,8 @@ Button {
     background: Rectangle {
         radius: Theme.radius
         color: !control.enabled ? (control.quiet ? "transparent" : Theme.rail)
-             : control.primary ? (control.down ? "#1946b0" : control.hovered ? "#194fcf" : Theme.blue)
+             : control.primary ? (control.danger ? (control.hovered || control.down ? "#a21a1a" : "#c72b2b")
+                                               : control.down ? "#1946b0" : control.hovered ? "#194fcf" : Theme.blue)
              : control.hovered ? Theme.hover : control.quiet ? "transparent" : Theme.surface
         border.width: control.activeFocus ? 2 : control.quiet || control.primary ? 0 : 1
         border.color: control.activeFocus ? Theme.blue : Theme.line

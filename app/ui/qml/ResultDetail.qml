@@ -6,7 +6,7 @@ Item {
     id: page
     required property var view
     readonly property var result: view.results
-    readonly property var image: result.image
+    readonly property var image: desktop.selectedImage
     readonly property bool external: result.runId === "external"
     signal reviewRequested(string caption)
 
@@ -32,6 +32,11 @@ Item {
             text: page.result.device + "  ·  " + page.result.scenes + " 个场景  ·  " + page.result.appCount + " 个 App"
             color: Theme.muted; font.pixelSize: 14
         }
+        Label {
+            visible: page.external
+            text: page.result.externalStatus
+            color: Theme.muted; font.pixelSize: 14
+        }
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
@@ -50,10 +55,13 @@ Item {
             ToolAction {
                 objectName: "reviewScope"
                 primary: true
-                text: page.external ? "审核本地图片" : "重新审核" + page.result.scopeName
-                enabled: !page.view.reviewBusy && page.result.reviewable > 0
-                onClicked: page.reviewRequested("审核范围  " + page.result.scopeName +
-                                                (page.external ? "" : " · " + page.result.reviewable + " 个 App"))
+                danger: page.view.reviewingRun
+                text: page.view.reviewStopping ? "正在停止…" : page.view.reviewingRun ? "停止审核" : "审核"
+                enabled: !page.view.closing && (page.view.reviewingRun ? !page.view.reviewStopping : page.result.reviewable > 0)
+                onClicked: {
+                    if (page.view.reviewingRun) desktop.stopReview()
+                    else page.reviewRequested(page.external ? "审核本地图片" : "审核已选 " + page.result.reviewable + " 个 App")
+                }
             }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
@@ -74,25 +82,62 @@ Item {
                     required property var modelData
                     width: ListView.view.width
                     height: modelData.depth ? 52 : 37
-                    leftPadding: modelData.depth ? 21 : 9
+                    padding: 0
+                    leftPadding: modelData.depth ? 16 : 5
                     rightPadding: 5
                     onClicked: desktop.selectScope(modelData.id)
                     background: Rectangle { radius: 6; color: entry.modelData.id === page.result.scopeId ? Theme.softBlue : entry.hovered ? Theme.hover : Theme.surface }
-                    contentItem: Column {
-                        spacing: 3
-                        Label {
-                            width: parent.width; text: entry.modelData.label; elide: Text.ElideRight
-                            color: Theme.ink; font.weight: entry.modelData.depth ? Font.Normal : Font.DemiBold; font.pixelSize: 14
+                    contentItem: RowLayout {
+                        spacing: 5
+                        SelectionBox {
+                            objectName: "reviewScopeCheck"
+                            enabled: entry.modelData.selectable && !page.view.reviewingRun && !page.view.closing
+                            checked: entry.modelData.checked
+                            Accessible.name: "选择审核 " + entry.modelData.label
+                            onToggled: desktop.checkReviewScope(entry.modelData.id, checked)
                         }
-                        Label { visible: !!text; width: parent.width; text: entry.modelData.status; elide: Text.ElideRight; color: Theme.muted; font.pixelSize: 12 }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Label {
+                                Layout.fillWidth: true; text: entry.modelData.label; elide: Text.ElideRight
+                                color: Theme.ink; font.weight: entry.modelData.depth ? Font.Normal : Font.DemiBold; font.pixelSize: 14
+                            }
+                            RowLayout {
+                                visible: !!entry.modelData.status
+                                Layout.fillWidth: true
+                                spacing: 5
+                                Label {
+                                    visible: entry.modelData.state === "completed"
+                                    text: "✓"; color: "#217244"; font.bold: true
+                                }
+                                Canvas {
+                                    id: spinner
+                                    visible: entry.modelData.state === "running"
+                                    Layout.preferredWidth: 12; Layout.preferredHeight: 12
+                                    onPaint: {
+                                        const ctx = getContext("2d")
+                                        ctx.clearRect(0, 0, width, height)
+                                        ctx.strokeStyle = "#c72b2b"; ctx.lineWidth = 2
+                                        ctx.beginPath(); ctx.arc(6, 6, 4.5, 0, Math.PI * 1.55); ctx.stroke()
+                                    }
+                                    RotationAnimator on rotation { from: 0; to: 360; duration: 900; loops: Animation.Infinite; running: spinner.visible }
+                                }
+                                Label {
+                                    Layout.fillWidth: true; text: entry.modelData.status; elide: Text.ElideRight
+                                    color: Theme.muted; font.pixelSize: 12
+                                }
+                            }
+                        }
                     }
                 }
             }
             Rectangle { visible: !page.external; Layout.preferredWidth: 1; Layout.fillHeight: true; color: Theme.line }
             ListView {
+                objectName: "resultThumbnails"
                 Layout.preferredWidth: 132; Layout.minimumWidth: 132; Layout.maximumWidth: 132
                 Layout.fillHeight: true
-                model: page.result.images
+                model: desktop.thumbnails
                 clip: true; spacing: 4
                 ScrollBar.vertical: ScrollBar {}
                 delegate: Column {
@@ -108,9 +153,14 @@ Item {
                         id: tile
                         width: parent.width; height: 78; padding: 5
                         onClicked: desktop.selectImage(thumb.modelData.key)
-                        background: Rectangle { radius: 6; color: thumb.modelData.key === page.result.imageKey ? Theme.softBlue : tile.hovered ? Theme.hover : Theme.surface }
+                        background: Rectangle { radius: 6; color: thumb.modelData.key === page.image.key ? Theme.softBlue : tile.hovered ? Theme.hover : Theme.surface }
                         contentItem: RowLayout {
-                            Image { Layout.preferredWidth: 49; Layout.fillHeight: true; source: thumb.modelData.url; sourceSize: Qt.size(120, 120); fillMode: Image.PreserveAspectFit; asynchronous: true }
+                            Image {
+                                Layout.preferredWidth: 49; Layout.fillHeight: true
+                                source: thumb.modelData.url
+                                sourceSize: Qt.size(Theme.thumbnailSize, Theme.thumbnailSize)
+                                fillMode: Image.PreserveAspectFit; asynchronous: true
+                            }
                             Label { Layout.fillWidth: true; text: thumb.modelData.original; elide: Text.ElideMiddle; color: Theme.ink; font.pixelSize: 12 }
                         }
                     }

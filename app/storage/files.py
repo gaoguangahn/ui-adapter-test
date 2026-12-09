@@ -12,8 +12,8 @@ def uid() -> str:
     return uuid4().hex
 
 
-def now() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+def now(timespec="seconds") -> str:
+    return datetime.now().astimezone().isoformat(timespec=timespec)
 
 
 def read(path: Path) -> dict:

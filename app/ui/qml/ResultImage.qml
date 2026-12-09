@@ -5,8 +5,13 @@ import QtQuick.Layouts
 Rectangle {
     id: panel
     property var entry: ({})
+    readonly property url imageSource: entry.url || ""
     property real zoom: 0
-    onEntryChanged: if (image.source.toString() !== (entry.url || "")) zoom = 0
+    onImageSourceChanged: {
+        zoom = 0
+        viewport.contentX = 0
+        viewport.contentY = 0
+    }
     radius: 5
     color: Theme.preview
     clip: true
@@ -28,6 +33,14 @@ Rectangle {
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Image {
+                anchors.fill: parent; anchors.margins: 14
+                source: image.status === Image.Loading ? panel.imageSource : ""
+                sourceSize: Qt.size(Theme.thumbnailSize, Theme.thumbnailSize)
+                fillMode: Image.PreserveAspectFit
+                asynchronous: true
+                visible: image.status === Image.Loading
+            }
             Flickable {
                 id: viewport
                 anchors.fill: parent; anchors.margins: 14; clip: true
@@ -35,12 +48,13 @@ Rectangle {
                 contentHeight: Math.max(height, image.height)
                 Image {
                     id: image
+                    objectName: "resultFullImage"
                     readonly property real fitScale: Math.min(viewport.width / Math.max(1, sourceSize.width),
                                                                viewport.height / Math.max(1, sourceSize.height), 1)
                     x: (viewport.contentWidth - width) / 2; y: (viewport.contentHeight - height) / 2
                     width: sourceSize.width * (panel.zoom || fitScale)
                     height: sourceSize.height * (panel.zoom || fitScale)
-                    source: panel.entry.url || ""
+                    source: panel.imageSource
                     fillMode: Image.PreserveAspectFit; asynchronous: true
                 }
                 ScrollBar.vertical: ScrollBar {}

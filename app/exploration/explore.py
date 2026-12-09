@@ -16,12 +16,12 @@ LABELS = {
 }
 
 
-def explore(device, client, package, goal, coverage, on_observation):
-    tools = DeviceTools(device, vision=True, on_observation=on_observation)
+def explore(device, client, package, goal, coverage, on_observation, stop=None):
+    tools = DeviceTools(device, vision=True, on_observation=on_observation, stop=stop)
     definitions = [tool for tool in tools.definitions() if tool.name not in ("home", "open_app")]
     deadline = time.monotonic() + 180
     return AgentLoop(client, PROMPT, definitions).run(
         goal, tools.observe(), context={"应用包名": package, "此前已覆盖": coverage.copy()},
         summary_interval=8, summary_prompt=SUMMARY, max_turns=100, deadline=deadline,
-        final_summary_timeout=15, observation_labels=LABELS,
+        final_summary_timeout=15, observation_labels=LABELS, cancellation=stop,
     )
