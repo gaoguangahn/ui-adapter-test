@@ -162,3 +162,19 @@ def encode_screen_jpeg(image: np.ndarray, *, max_edge: int, quality: int) -> tup
         raise ValueError("截图编码失败")
     return encoded.tobytes(), (image.shape[1], image.shape[0])
 
+
+def swipe_region_changed(before: bytes, after: bytes, gesture: dict) -> bool:
+    """Compare the gesture area so video playback elsewhere does not mask a stationary toolbar."""
+    def gray(image):
+        return cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+
+    old, new = gray(before), gray(after)
+    if old.shape != new.shape:
+        return True
+    height, width = old.shape
+    pad = max(4, round(min(width, height) * 0.035))
+    xs = sorted((gesture["start_x"], gesture["end_x"]))
+    ys = sorted((gesture["start_y"], gesture["end_y"]))
+    region = np.s_[max(0, ys[0]-pad):min(height, ys[1]+pad+1),
+                   max(0, xs[0]-pad):min(width, xs[1]+pad+1)]
+    return float(cv2.absdiff(old[region], new[region]).mean()) > 2.0

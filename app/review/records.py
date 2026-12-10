@@ -48,3 +48,14 @@ def image_path(directory: Path, item: dict) -> Path | None:
     if relative.is_absolute() or relative.drive or ".." in relative.parts:
         return None
     return directory / relative
+
+
+def read_manual_issues(directory: Path) -> set[str]:
+    try:
+        return set(read(directory / "manual_issues.json")["images"])
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return set()
+
+
+def save_manual_issues(directory: Path, paths: set[str]) -> None:
+    atomic_write_json(directory / "manual_issues.json", {"images": sorted(paths)})

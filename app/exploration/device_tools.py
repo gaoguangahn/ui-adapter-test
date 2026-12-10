@@ -18,6 +18,7 @@ from .observation import (
     capture_screen,
     encode_screen_jpeg,
     read_screen,
+    swipe_region_changed,
 )
 
 _PACKAGE = re.compile(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+")
@@ -86,6 +87,10 @@ class DeviceTools:
                 Tool("click_at", "点击树中无可定位控件的目标，使用最新截图上的像素坐标。",
                      {"screenshot_id": {"type": "string"}, "x": {"type": "integer"},
                       "y": {"type": "integer"}}, self.click_at),
+                Tool("swipe_at", "在最新截图指定的区域滑动。起点和终点均为截图像素坐标，方向是手指移动方向。返回滑动后的截图和控件更新。",
+                     {"screenshot_id": {"type": "string"},
+                      **{axis: {"type": "integer"} for axis in ("start_x", "start_y", "end_x", "end_y")}},
+                     self.swipe_at),
             ] if self.vision else []),
         ]
 
@@ -136,6 +141,10 @@ class DeviceTools:
     def click_at(self, screenshot_id: str, x: int, y: int) -> ToolResult:
         return self.perform("click_at", {"screenshot_id": screenshot_id, "x": x, "y": y})
 
+    def swipe_at(self, screenshot_id: str, start_x: int, start_y: int, end_x: int, end_y: int) -> ToolResult:
+        return self.perform("swipe_at", {"screenshot_id": screenshot_id, "start_x": start_x,
+                                        "start_y": start_y, "end_x": end_x, "end_y": end_y})
+
     def _targeted(self, name: str, target: str | None,
                   arguments: dict | None = None) -> ToolResult:
         def resolve() -> tuple[Screen, Control | None]:
@@ -174,10 +183,13 @@ class DeviceTools:
             self.on_action(DeviceAction(name, arguments, previous, control, outcome["executed"]))
         if outcome["executed"] is not False:
             self.shot = None
-        include_picture = self.result_picture and outcome["executed"] is not False
+        prior_preview = self.last_preview
+        include_picture = (self.result_picture or name == "swipe_at") and outcome["executed"] is not False
         if include_picture:
             self.result_picture = False
         observation = self.observe(action_picture=include_picture)
+        if name == "swipe_at" and include_picture and prior_preview and observation.image:
+            outcome["swipe_region_changed"] = swipe_region_changed(prior_preview, observation.image, arguments)
         if before is not None and before.available and self.current is not None and self.current.available:
             outcome["semantic_changed"] = before != self.current
         return ToolResult(outcome | {"observation": observation.data}, observation.image)
@@ -192,7 +204,14 @@ class DeviceTools:
         elif name == "home":
             self.device.home()
         elif name == "click_at":
-            self._click_point(**arguments)
+            self.device.click(point=self._device_point(**arguments))
+        elif name == "swipe_at":
+            shot = arguments["screenshot_id"]
+            start = self._device_point(shot, arguments["start_x"], arguments["start_y"])
+            end = self._device_point(shot, arguments["end_x"], arguments["end_y"])
+            if start == end:
+                raise TargetUnavailable("滑动起点和终点重合")
+            self.device.swipe(start=start, end=end)
         elif name == "swipe":
             self._swipe(arguments["direction"], control, screen)
         elif name in ("click", "long_click", "input_text") and control is not None:
@@ -221,15 +240,15 @@ class DeviceTools:
             raise TargetUnavailable("当前区域太小，无法滑动")
         self.device.swipe(start=start, end=end)
 
-    def _click_point(self, screenshot_id: str, x: int, y: int) -> None:
+    def _device_point(self, screenshot_id: str, x: int, y: int) -> tuple[int, int]:
         if self.shot is None or screenshot_id != self.shot.id or self.current is None:
             raise TargetUnavailable("截图已失效，请获取最新截图")
         width, height = self.shot.size
         if not (0 <= x < width and 0 <= y < height):
-            raise TargetUnavailable("点击坐标超出截图范围")
+            raise TargetUnavailable("坐标超出截图范围")
         screen_width, screen_height = self.current.size
         px, py = x * screen_width // width, y * screen_height // height
-        self.device.click(point=(px, py))
+        return px, py
 
     def read_current(self) -> Screen:
         try:

@@ -5,6 +5,8 @@ from hashlib import blake2s
 
 
 def action_key(name, arguments):
+    if name == "swipe_at":
+        return (name, None, None, None, *(arguments.get(k) for k in ("start_x", "start_y", "end_x", "end_y")))
     return (name, arguments.get("target"), arguments.get("direction"),
             arguments.get("text"), arguments.get("x"), arguments.get("y"))
 
@@ -12,9 +14,9 @@ def action_key(name, arguments):
 def same_attempt(first, second):
     if first is None or first[:4] != second[:4]:
         return False
-    if second[0] == "click_at" and all(isinstance(v, int) for v in (*first[4:], *second[4:])):
+    if second[0] in ("click_at", "swipe_at") and all(isinstance(v, int) for v in (*first[4:], *second[4:])):
         # Preview coordinates, measured from the first tap to avoid accumulating drift.
-        return max(abs(first[4] - second[4]), abs(first[5] - second[5])) <= 12
+        return all(abs(a - b) <= 12 for a, b in zip(first[4:], second[4:]))
     return first == second
 
 
@@ -41,13 +43,16 @@ class LoopGuard:
 
         self.failures = self.failures + 1 if failed else 0
         action = action_key(name, arguments)
-        if not same_attempt(self.last_action, action) or data.get("semantic_changed") is not False:
+        unchanged = data.get("semantic_changed") is False
+        if name == "swipe_at" and data.get("swipe_region_changed"):
+            unchanged = False
+        if not same_attempt(self.last_action, action) or not unchanged:
             self.unchanged = 0
             self.saw_visual_change = False
             self.last_action = action
-        if data.get("semantic_changed") is False:
+        if unchanged:
             self.unchanged += 1
-            self.saw_visual_change |= bool(observed.get("pixels_changed_since_last_image"))
+            self.saw_visual_change |= bool(data.get("swipe_region_changed", observed.get("pixels_changed_since_last_image")))
         self.trail.append((action, page))
         trail = list(self.trail)
         repeats = 0

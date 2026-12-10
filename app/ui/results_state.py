@@ -141,8 +141,13 @@ class ResultsState:
             paths = dict.fromkeys([*originals, *entries])
             group_start = True
             for original_path in paths:
-                item = entries.get(original_path) or originals[original_path]
-                if self.only_issues and not issue(item):
+                item = entries.get(original_path)
+                if item is None:
+                    item = originals[original_path] | {"status": "unreviewed"}
+                    if original_path in app.manual_issues:
+                        item["decision"] = "manual_issue"
+                has_issue = issue(item)
+                if self.only_issues and not has_issue:
                     continue
                 path = image_path(app.directory, item)
                 rows.append(item | {
@@ -154,7 +159,7 @@ class ResultsState:
                     "issues": [finding | {"name": issue_names.get(finding.get("issue_id"), finding.get("rule", ""))}
                                for finding in item["issues"]],
                     "audited": bool(audit and item["path"] in entries),
-                    "status": item["status"] if original_path in entries else "unreviewed",
+                    "hasIssue": has_issue,
                 })
                 group_start = False
         return rows
@@ -174,6 +179,20 @@ class ResultsState:
                     if run is self.run and app in self.apps():
                         self._image_context = None
                     return
+
+    def mark_selected_image(self, is_issue):
+        row = self.select_image()
+        if not row or row["hasIssue"] == is_issue:
+            return
+        index = self.image_rows().index(row)
+        app = next(app for app in self.apps() if app.key == row["appKey"])
+        app.mark_image(row["path"], self.audit_id, is_issue)
+        self._image_context = None
+        rows = self.image_rows()
+        if row["key"] in self._images_by_key:
+            self.image_key = row["key"]
+        else:
+            self.image_key = rows[min(index, len(rows) - 1)]["key"] if rows else ""
 
     def image_reference(self):
         row = self.select_image()
@@ -196,8 +215,8 @@ class ResultsState:
             auditing = 0
             for app in run.apps:
                 record = app.report()
+                problems += app.problem_count(record)
                 if record:
-                    problems += sum(issue(image) for image in record["images"])
                     if record["status"] == "partial":
                         partial += 1
                     elif record["status"] != "completed":

@@ -15,7 +15,7 @@ from ..execution.runner import execute
 from ..model.client import ChatModel
 from ..model.profiles import DEFAULT, ModelProfile, ModelProfiles
 from ..review.jobs import ReviewJob, stop_queued
-from ..review.records import load, save
+from ..review.records import save
 from ..review.service import prepare_review
 from ..storage.files import now, uid
 from ..storage.issues import IssueStore
@@ -715,21 +715,15 @@ class Desktop(QObject):
         self.queue.append(ReviewJob(self.results.run_key, [ref], config, 1, retry_image=path))
         self.next_review()
 
-    @Slot(str)
-    def decision(self, status):
-        if self.review_job or not (selection := self.results.image_reference()):
+    @Slot(bool)
+    def markImageIssue(self, is_issue):
+        if self.closing or self.review_job:
             return
-        ref, path = selection
         try:
-            report = load(ref)
-            item = next(row for row in report["images"] if row["path"] == path)
-            if item["status"] == "issue":
-                item["decision"] = status
-                save(ref, report)
+            self.results.mark_selected_image(is_issue)
         except (OSError, ValueError) as error:
             self.notification.emit(str(error))
             return
-        self.results.refresh_app(ref.manifest.parent)
         self.changed.emit()
 
     @Slot(result=bool)

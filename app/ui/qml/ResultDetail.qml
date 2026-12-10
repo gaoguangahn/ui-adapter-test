@@ -134,10 +134,16 @@ Item {
             }
             Rectangle { visible: !page.external; Layout.preferredWidth: 1; Layout.fillHeight: true; color: Theme.line }
             ListView {
+                id: thumbnails
                 objectName: "resultThumbnails"
                 Layout.preferredWidth: 132; Layout.minimumWidth: 132; Layout.maximumWidth: 132
                 Layout.fillHeight: true
                 model: desktop.thumbnails
+                currentIndex: model.findIndex(item => item.key === page.image.key)
+                onModelChanged: Qt.callLater(() => {
+                    if (thumbnails.currentIndex >= 0)
+                        thumbnails.positionViewAtIndex(thumbnails.currentIndex, ListView.Contain)
+                })
                 clip: true; spacing: 4
                 ScrollBar.vertical: ScrollBar {}
                 delegate: Column {
@@ -183,10 +189,10 @@ Item {
                 Label { text: "审核结论"; color: Theme.ink; font.pixelSize: 20; font.weight: Font.DemiBold }
                 RowLayout {
                     Layout.fillWidth: true
-                    Rectangle { visible: page.image.status === "issue"; width: 11; height: 11; radius: 6; color: "#ffa629" }
+                    Rectangle { visible: !!page.image.hasIssue; width: 11; height: 11; radius: 6; color: "#ffa629" }
                     Label {
-                        text: page.image.decision === "confirmed" ? "已确认问题" : page.image.decision === "false_positive" ? "已标记误报" :
-                              (({issue:"疑似问题", clear:"未发现问题", error:"审核失败", pending:"待审核", unreviewed:"未审核"})[page.image.status] || "—")
+                        text: page.image.hasIssue ? "有问题" : page.image.decision === "false_positive" ? "已标记误报" :
+                              (({clear:"未发现问题", error:"审核失败", pending:"待审核", unreviewed:"未审核"})[page.image.status] || "—")
                         font.pixelSize: 16; font.weight: Font.DemiBold; color: Theme.ink
                     }
                 }
@@ -221,10 +227,12 @@ Item {
                         Label { width: parent.width; visible: !!text; text: page.image.error || ""; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: Theme.muted }
                     }
                 }
-                RowLayout {
-                    visible: page.image.status === "issue"
-                    ToolAction { text: "确认问题"; primary: true; enabled: !page.view.reviewBusy; onClicked: desktop.decision("confirmed") }
-                    ToolAction { text: "标记误报"; enabled: !page.view.reviewBusy; onClicked: desktop.decision("false_positive") }
+                ToolAction {
+                    objectName: "markImageIssue"
+                    visible: !!page.image.key && (page.image.hasIssue || !page.result.onlyIssues)
+                    text: page.image.hasIssue ? "标记误报" : "标为问题"
+                    enabled: !page.view.reviewBusy && !page.view.closing
+                    onClicked: desktop.markImageIssue(!page.image.hasIssue)
                 }
                 ToolAction { visible: page.image.status === "error"; text: "重试当前图片"; enabled: !page.view.reviewBusy; onClicked: desktop.retryImage() }
             }
