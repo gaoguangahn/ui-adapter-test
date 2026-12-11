@@ -1,8 +1,10 @@
+from os.path import commonpath
 from pathlib import Path
 
 from PySide6.QtCore import QUrl
 
 from ..execution.results import AppResult, TestResult, issue, read_app, scan_results
+from ..execution.result_export import ExportRow
 from ..review.jobs import review_progress
 from ..review.records import definitions, image_path, reference, reports
 from ..review.service import source_images
@@ -131,15 +133,15 @@ class ResultsState:
     def image_rows(self):
         context = (id(self.run), self.scope, self.audit_id, self.image_filter)
         if self._image_context != context:
-            self._image_rows = self._build_image_rows()
+            self._image_rows, self._image_counts = self._build_image_rows(self.apps(), self.image_filter)
             self._images_by_key = {row["key"]: row for row in self._image_rows}
             self._image_context = context
         return self._image_rows
 
-    def _build_image_rows(self):
+    def _build_image_rows(self, apps, image_filter):
         rows = []
         counts = dict.fromkeys(("all", "issue", "clear"), 0)
-        for app in self.apps():
+        for app in apps:
             audit = app.report(self.audit_id)
             entries = {item["path"]: item for item in audit["images"]} if audit else {}
             snapshot = definitions(audit) if audit else []
@@ -158,7 +160,7 @@ class ResultsState:
                 counts["all"] += 1
                 counts["issue"] += has_issue
                 counts["clear"] += is_clear
-                if (self.image_filter == "issue" and not has_issue) or (self.image_filter == "clear" and not is_clear):
+                if (image_filter == "issue" and not has_issue) or (image_filter == "clear" and not is_clear):
                     continue
                 path = image_path(app.directory, item)
                 original = originals.get(original_path, {})
@@ -176,7 +178,7 @@ class ResultsState:
                     "pagePath": edited_path or " → ".join(
                         name for i, name in enumerate(segments) if i == 0 or segments[i - 1] != name
                     ),
-                    "key": app.key + "|" + item["path"], "appKey": app.key, "app": app.name,
+                    "key": app.key + "|" + item["path"], "appKey": app.key, "app": app.name, "scene": app.scene,
                     "group": f"{app.scene} · {app.name}", "groupStart": group_start,
                     "original": Path(item["path"]).name,
                     "url": QUrl.fromLocalFile(str(path)).toString() if path and path.is_file() else "",
@@ -187,8 +189,28 @@ class ResultsState:
                     "hasIssue": has_issue,
                 })
                 group_start = False
-        self._image_counts = counts
-        return rows
+        return rows, counts
+
+    def export_results(self, active_run):
+        apps = self.review_apps(active_run)
+        if not apps:
+            return None, []
+        directory = self.run.directory
+        if directory is None:
+            directory = apps[0].directory if self.run.id == "external" else Path(commonpath(
+                [app.directory.parent for app in self.run.apps]
+            ))
+        rows, _ = self._build_image_rows(apps, "issue")
+        exported = []
+        for row in rows:
+            descriptions = ["：".join(filter(None, (finding["name"], finding.get("reason"))))
+                            for finding in row["issues"]]
+            description = "\n".join(filter(None, descriptions)) or (
+                "人工标记为问题" if row.get("decision") == "manual_issue" else "有问题"
+            )
+            picture = Path(QUrl(row["url"]).toLocalFile()) if row["url"] else None
+            exported.append(ExportRow(row["scene"], row["app"], row["pagePath"], description, picture))
+        return directory, exported
 
     def select_image(self):
         rows = self.image_rows()

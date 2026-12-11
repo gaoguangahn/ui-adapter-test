@@ -11,6 +11,7 @@ from PySide6.QtQuickControls2 import QQuickStyle
 
 from ..devices.adb import discover
 from ..diagnostics import event, log_context
+from ..execution.result_export import write_result_workbook
 from ..execution.runner import execute
 from ..model.client import ChatModel
 from ..model.profiles import DEFAULT, ModelProfile, ModelProfiles
@@ -86,6 +87,7 @@ class Desktop(QObject):
         self._image_text_timer.setInterval(350)
         self._image_text_timer.timeout.connect(self.flush_image_text)
         self.execution_job = None
+        self.export_job = None
         self.discovery_job = None
         self.review_job = None
         self.active_review = None
@@ -147,6 +149,7 @@ class Desktop(QObject):
             "automatic": self.automatic, "defaultOutput": str(self.locations.default_results),
             "executionBusy": self.execution_job is not None, "executionMessage": self.execution_message,
             "results": self.results.view(self.review_work(), active_run),
+            "exportBusy": self.export_job is not None,
             "reviewConcurrency": self.locations.settings["review_concurrency"],
             "executionStopping": bool(self.execution_job and self.execution_stop.requested),
             "reviewingRun": bool(current_tasks or auto_pending),
@@ -537,6 +540,37 @@ class Desktop(QObject):
             directory = next(iter(folders)) if len(folders) == 1 else self.locations.default_results
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
+    @Slot()
+    def exportResults(self):
+        if self.export_job or self.closing:
+            return
+        self.flush_image_text()
+        directory, rows = self.results.export_results(self.active_run if self.execution_job else "")
+        if not rows:
+            self.notification.emit("所选场景或 App 的当前审核记录没有问题截图。")
+            return
+        self.export_job = Job(self, lambda *_: write_result_workbook(directory, rows))
+        self.export_job.result.connect(self.export_succeeded)
+        self.export_job.failure.connect(self.export_failed)
+        self.export_job.finished.connect(self.export_finished)
+        self.export_job.start()
+        self.changed.emit()
+
+    @Slot(object)
+    def export_succeeded(self, path):
+        self.notification.emit(f"Excel 已保存至\n{path}")
+
+    @Slot(str)
+    def export_failed(self, error):
+        self.notification.emit(f"导出失败\n{error}")
+
+    @Slot()
+    def export_finished(self):
+        self.export_job.deleteLater()
+        self.export_job = None
+        self.changed.emit()
+        self.maybe_close()
+
     @Slot(QUrl)
     def openFolder(self, url):
         if not url.isLocalFile():
@@ -761,7 +795,7 @@ class Desktop(QObject):
     @Slot(result=bool)
     def canClose(self):
         self.flush_image_text()
-        return not (self.execution_job or self.review_job or self.discovery_job or self.model_job or self.queue)
+        return not (self.execution_job or self.review_job or self.discovery_job or self.model_job or self.export_job or self.queue)
 
     @Slot()
     def stopAndClose(self):

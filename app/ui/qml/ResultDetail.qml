@@ -19,6 +19,12 @@ Item {
             Layout.fillWidth: true
             ToolAction { text: "测试结果"; quiet: true; onClicked: desktop.closeResult() }
             Item { Layout.fillWidth: true }
+            ToolAction {
+                objectName: "exportResults"
+                text: page.view.exportBusy ? "导出中…" : "导出结果"
+                enabled: !page.view.exportBusy && !page.view.closing && page.result.reviewable > 0
+                onClicked: desktop.exportResults()
+            }
             ToolAction { text: "打开结果文件夹"; glyph: "folder"; onClicked: desktop.openResultsDirectory() }
         }
         Label {
@@ -102,7 +108,7 @@ Item {
                             objectName: "reviewScopeCheck"
                             enabled: entry.modelData.selectable && !page.view.reviewingRun && !page.view.closing
                             checked: entry.modelData.checked
-                            Accessible.name: "选择审核 " + entry.modelData.label
+                            Accessible.name: "选择 " + entry.modelData.label
                             onToggled: desktop.checkReviewScope(entry.modelData.id, checked)
                         }
                         ColumnLayout {
