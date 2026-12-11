@@ -226,9 +226,6 @@ Item {
                         width: notes.availableWidth
                         spacing: 12
                         ColumnLayout {
-                            id: pathInfo
-                            readonly property var nav: page.image.navigation || ({})
-                            readonly property bool pathAvailable: !!page.image.pagePathEdited || nav.path_status === "confirmed"
                             visible: !!page.image.key
                             Layout.fillWidth: true
                             spacing: 3
@@ -241,32 +238,8 @@ Item {
                                 Layout.fillWidth: true
                                 imageKey: page.image.key || ""
                                 field: "pagePath"
-                                savedText: pathInfo.pathAvailable ? page.image.pagePath : ""
+                                savedText: page.image.pagePath || ""
                                 placeholderText: "点击填写路径"
-                            }
-                            Label {
-                                Layout.fillWidth: true
-                                visible: !pathInfo.pathAvailable && !pathField.text && !!pathInfo.nav.path_status
-                                wrapMode: Text.Wrap
-                                textFormat: Text.PlainText
-                                color: Theme.muted
-                                text: "当前页面 " + (pathInfo.nav.page_name || "待确认")
-                                      + (page.image.pagePath ? "\n最近确认路径 " + page.image.pagePath : "")
-                            }
-                        }
-                        ColumnLayout {
-                            visible: !!page.image.key
-                            Layout.fillWidth: true
-                            spacing: 3
-                            Label { text: "测试目标"; color: Theme.ink; font.weight: Font.DemiBold }
-                            ResultTextField {
-                                objectName: "imageGoalField"
-                                Accessible.name: "测试目标"
-                                Layout.fillWidth: true
-                                imageKey: page.image.key || ""
-                                field: "goal"
-                                savedText: page.image.goal || ""
-                                placeholderText: "点击填写测试目标"
                             }
                         }
                         ColumnLayout {

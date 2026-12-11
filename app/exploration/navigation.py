@@ -1,145 +1,169 @@
-"""Maintain the confirmed navigation stack for one app run."""
-from dataclasses import dataclass
+"""Collect observations across goals and resolve their routes once all entrances are known."""
+from collections import defaultdict
+from dataclasses import dataclass, field
+from heapq import heappop, heappush
 
-import cv2
+
+def entrance(control):
+    if control is None or "可点击" not in control.states or "不可用" in control.states:
+        return None
+    label = (control.selector.get("description") or control.value).strip()
+    resource = control.selector.get("resourceId", "")
+    if not label and not resource:
+        return None
+    return (control.role, label, resource)
 
 
-@dataclass(frozen=True)
-class Evidence:
+@dataclass
+class View:
     location: tuple
     titles: frozenset
-    tabs: tuple
-    labels: frozenset
-
-    @classmethod
-    def from_screen(cls, screen):
-        nodes = {n.id: n for n in screen.controls}
-        titles, tabs, labels = set(), [], set()
-        for n in screen.controls:
-            label = n.selector.get("description") or n.value
-            if not label:
-                continue
-            labels.add((n.role, label))
-            resource = n.selector.get("resourceId", "").rsplit("/", 1)[-1].lower()
-            if "title" in resource and n.bounds[1] < screen.size[1] // 4:
-                titles.add(label)
-            if "已选择" in n.states:
-                siblings = frozenset((s.selector.get("description") or s.value)
-                                     for s in nodes.values() if s.parent == n.parent
-                                     and (n.parent or (s.role == n.role and abs(s.bounds[1] - n.bounds[1]) < 8))
-                                     and (s.value or s.selector.get("description")))
-                if len(siblings) > 1:
-                    tabs.append((siblings, label))
-        return cls((screen.package, screen.activity), frozenset(titles), tuple(tabs), frozenset(labels))
-
-    def matches(self, other):
-        if self.location != other.location or self.titles != other.titles or self.tabs != other.tabs:
-            return False
-        if self.labels and self.labels == other.labels:
-            return True
-        common = self.labels & other.labels
-        return bool((self.titles or self.tabs) and len(common) >= 2
-                    and len(common) / len(self.labels | other.labels) >= 0.65)
+    selected: frozenset
+    entrances: frozenset
+    record: dict
+    trigger: tuple | None
+    name: str = ""
+    node: int = -1
 
 
 @dataclass
 class Page:
     name: str
-    evidence: Evidence
+    sample: View
+    entrances: set = field(default_factory=set)
+
+
+def affinity(left, right):
+    if left.location != right.location or left.selected != right.selected:
+        return 0
+    if left.titles and right.titles and left.titles != right.titles:
+        return 0
+    common = left.entrances & right.entrances
+    overlap = len(common) / max(1, len(left.entrances | right.entrances))
+    if (left.titles and left.titles == right.titles) or left.selected:
+        return 1 + overlap
+    return overlap if len(common) >= 2 and overlap >= 0.8 else 0
 
 
 class Navigation:
     def __init__(self):
-        self.stack = []
+        self.views = []
         self.record = {}
-        self.evidence = None
-        self.before = []
-        self.action = ""
-        self.preview = None
-        self.size = None
-        self.same_page = False
+        self.trigger = None
 
-    def observe(self, screen, action="", frame=None):
-        evidence = Evidence.from_screen(screen)
-        preview = cv2.resize(frame, (96, 96), interpolation=cv2.INTER_AREA) if frame is not None else None
-        self.same_page = False
-        if (preview is not None and self.preview is not None and screen.size == self.size
-                and screen.available and self.record.get("path_status") == "confirmed"
-                and evidence.matches(self.evidence)):
-            changed = cv2.absdiff(preview, self.preview).max(axis=2) > 12
-            self.same_page = changed.mean() < 0.01
-        self.preview = preview
-        self.size = screen.size
-        # A fresh look can clarify the outcome of the preceding device action.
-        if action or self.record.get("path_status") != "pending":
-            self.action = action
-            self.before = self.stack.copy()
-        self.evidence = evidence
-        self.record = {"page_name": "", "page_path": [p.name for p in self.before],
-                       "path_status": "pending"}
-        self.record["arrival_action"] = action
-        self._resolve("")
+    def observe(self, screen, action=""):
+        titles, selected, entrances = set(), set(), set()
+        for control in screen.controls:
+            label = control.selector.get("description") or control.value
+            if label and "已选择" in control.states:
+                selected.add(label)
+            resource = control.selector.get("resourceId", "").rsplit("/", 1)[-1].lower()
+            if label and "title" in resource and control.bounds[1] < screen.size[1] // 4:
+                titles.add(label)
+            if key := entrance(control):
+                entrances.add(key)
+        self.record = {"page_name": "", "arrival_action": action}
+        view = View((screen.package, screen.activity), frozenset(titles), frozenset(selected),
+                    frozenset(entrances), self.record, self.trigger)
+        self.trigger = None
+        self.views.append(view)
         return self.record
 
     def name_page(self, name):
-        if name:
-            self._resolve(name.strip())
+        if self.views and name.strip():
+            self.views[-1].name = name.strip()
+            self.record["page_name"] = name.strip()
 
-    def _resolve(self, name):
-        pages = self.before.copy()
-        self.stack = pages.copy()
-        current = self.evidence
-        if self.same_page:
-            self._confirm(pages[:-1] + [Page(pages[-1].name, current)])
-            return
-        for i in reversed(range(len(pages))):
-            page = pages[i]
-            if not current.matches(page.evidence):
-                continue
-            if name and name != page.name:
-                # A visually identical shell can host distinct pages. Accept aliases
-                # when a known page name remains visible, or it is a read-only look.
-                visible = {label for _, label in current.labels}
-                if self.action not in ("", "swipe", "swipe_at") and (
-                        page.name not in visible or (i == len(pages) - 1 and page.evidence != current)):
+    def finalize(self):
+        pages = []
+        def assign(view, name):
+            candidates = [(i, p) for i, p in enumerate(pages) if p.sample.location == view.location]
+            for i, page in candidates:
+                if name and page.name == name and not (
+                        page.sample.selected and view.selected and page.sample.selected != view.selected):
+                    return i
+            scores = [(affinity(view, p.sample), i) for i, p in candidates]
+            best = max(scores, default=(0, -1))
+            if best[0] and sum(score == best[0] for score, _ in scores) == 1:
+                return best[1]
+            if not name:
+                return -1
+            pages.append(Page(name, view))
+            return len(pages) - 1
+
+        for view in self.views:
+            if view.name:
+                view.node = assign(view, view.name)
+        previous = None
+        edges = {}
+        observed_paths = {}
+        entry_labels = defaultdict(set)
+        destinations = defaultdict(set)
+        for view in self.views:
+            if view.node < 0:
+                view.node = assign(view, "")
+            if view.node < 0:
+                if previous and previous.location == view.location:
+                    view.node = previous.node
+                else:
+                    label = next(iter(sorted(view.titles)), "") or (view.location[1] or "未知页面").split(".")[-1]
+                    view.node = assign(view, label)
+            pages[view.node].entrances.update(view.entrances)
+            if previous and previous.node != view.node:
+                action = view.record["arrival_action"]
+                if action not in ("back", "home", "open_app"):
+                    edges[(previous.node, view.node)] = 0
+                    if view.trigger:
+                        role, label, resource = view.trigger
+                        destinations[(previous.location[0], role, label, resource)].add(view.node)
+                        if len(label) >= 2:
+                            destinations[(previous.location[0], role, label, "")].add(view.node)
+                        entry_labels[(previous.node, view.node)].add(label or resource)
+            if view.node not in observed_paths:
+                prefix = observed_paths[previous.node] if previous else []
+                observed_paths[view.node] = prefix + [view.node]
+            previous = view
+
+        for source, page in enumerate(pages):
+            for key in page.entrances:
+                role, label, resource = key
+                if label in ("更多", "确定", "确认", "取消", "返回", "下一步") or not (resource or len(label) >= 2):
                     continue
-            self._confirm(pages[:i] + [Page(page.name, current)])
-            return
-        if pages and self.action in ("swipe", "swipe_at", "input_text"):
-            top = pages[-1]
-            if current.location == top.evidence.location and current.tabs == top.evidence.tabs and (
-                    current.titles and current.titles == top.evidence.titles) and (not name or top.name == name):
-                self._confirm(pages[:-1] + [Page(top.name, current)])
-                return
-        if not name:
-            return
-        if pages:
-            top = pages[-1]
-            if top.name == name and top.evidence.location == current.location and (
-                    self.action in ("", "swipe", "swipe_at", "input_text") or
-                    (top.evidence.titles == current.titles and bool(top.evidence.labels & current.labels)
-                     and top.evidence.tabs == current.tabs and self.action == "back")):
-                self._confirm(pages[:-1] + [Page(name, current)])
-                return
-            if top.name == name and top.evidence.location == current.location and (
-                    top.evidence.titles == current.titles and top.evidence.tabs == current.tabs):
-                # An unchanged generic page name cannot establish a new child by itself.
-                self.record["page_name"] = name
-                return
-            # Sibling tabs replace the branch starting at that tab level.
-            for group, selected in current.tabs:
-                for i, page in enumerate(pages):
-                    if i == 0 and page.name in ("首页", "应用首页"):
-                        continue
-                    if page.evidence.location == current.location and any(
-                            old_group == group and old_label != selected for old_group, old_label in page.evidence.tabs):
-                        self._confirm(pages[:i] + [Page(name, current)])
-                        return
-            if self.action not in ("click", "click_at", "long_click", "open_app"):
-                self.record["page_name"] = name
-                return
-        self._confirm(pages + [Page(name, current)])
+                package = page.sample.location[0]
+                targets = destinations.get((package, role, label, resource))
+                if not targets:
+                    targets = destinations.get((package, role, label, ""), set())
+                if len(targets) == 1:
+                    target, = targets
+                    if source != target:
+                        edges.setdefault((source, target), 1)
+                        entry_labels[(source, target)].add(label or resource)
+        routes = shortest_routes(self.views[0].node, edges) if self.views else {}
+        for view in self.views:
+            path = routes.get(view.node, observed_paths[view.node])
+            view.record.update(node_id=view.node, page_name=pages[view.node].name,
+                               page_path=[pages[i].name for j, i in enumerate(path)
+                                          if j == 0 or pages[i].name != pages[path[j-1]].name])
+        return {"nodes": [{"id": i, "name": p.name, "activity": p.sample.location[1]} for i, p in enumerate(pages)],
+                "edges": [{"from": a, "to": b, "inferred": bool(cost), "controls": sorted(entry_labels[(a, b)])}
+                          for (a, b), cost in edges.items()]}
 
-    def _confirm(self, pages):
-        self.stack = pages
-        self.record.update(page_name=pages[-1].name, page_path=[p.name for p in pages], path_status="confirmed")
+
+def shortest_routes(root, edges):
+    adjacent = defaultdict(list)
+    for (source, target), inferred in edges.items():
+        adjacent[source].append((target, inferred))
+    queue = [(0, 0, root)]
+    costs = {root: (0, 0)}
+    routes = {root: [root]}
+    while queue:
+        length, guesses, source = heappop(queue)
+        if costs[source] != (length, guesses):
+            continue
+        for target, inferred in adjacent[source]:
+            cost = (length + 1, guesses + inferred)
+            if target not in costs or cost < costs[target]:
+                costs[target] = cost
+                routes[target] = routes[source] + [target]
+                heappush(queue, (*cost, target))
+    return routes

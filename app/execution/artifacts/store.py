@@ -19,6 +19,7 @@ class InspectionArtifacts:
     def __init__(self, case_dir: Path, application: dict, serial: str, model: str, scene: dict,
                  run_id: str, run_started: str):
         self.navigation = Navigation()
+        self.graph = None
         self.case_dir = case_dir
         self.goals = [{"goal": goal, "status": "pending", "observations": [], "turns": []} for goal in scene["goals"]]
         self.result = AppTestResult(run_id, run_started, application["name"], application["package"], serial, model,
@@ -42,6 +43,7 @@ class InspectionArtifacts:
         self.goals[index]["observations"].append(observation)
 
     def archive(self) -> None:
+        self.graph = self.navigation.finalize()
         for directory in self._archive_dirs.values():
             directory.mkdir(exist_ok=True)
         for index, (goal, screenshots) in enumerate(zip(self.goals, self._screenshots), 1):
@@ -100,6 +102,8 @@ class InspectionArtifacts:
 
     def save(self) -> None:
         data = vars(self.result) | {"goals": [self._saved_goal(goal) for goal in self.goals]}
+        if self.graph is not None:
+            data["navigation_graph"] = self.graph
         atomic_write_json(self.case_dir / "test.json", data)
 
     @staticmethod

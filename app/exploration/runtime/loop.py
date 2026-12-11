@@ -81,7 +81,7 @@ class AgentLoop:
              "summary": {"type": "string", "minLength": 1, "maxLength": 500}},
             finish,
         )}
-        page_field = {"type": "string", "maxLength": 64, "description": "当前观察的页面名称，沿用上次名称时可省略。"}
+        page_field = {"type": "string", "maxLength": 64, "description": "当前观察的简短页面名称，同一页面保持一致。"}
         tools = {key: replace(tool, properties=tool.properties | {"current_page": page_field},
                               optional=tool.optional + ("current_page",)) for key, tool in tools.items()}
         definitions = [tool.definition() for tool in tools.values()]

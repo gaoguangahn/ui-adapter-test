@@ -164,11 +164,18 @@ class ResultsState:
                 original = originals.get(original_path, {})
                 edited_path = app.image_text_overrides["pagePath"].get(original_path)
                 navigation = original.get("navigation", {})
+                segments = list(navigation.get("page_path") or [])
+                if navigation.get("path_status") == "pending" and navigation.get("page_name"):
+                    name = navigation["page_name"]
+                    if name in segments:
+                        segments = segments[:segments.index(name) + 1]
+                    else:
+                        segments.append(name)
                 rows.append(item | {
-                    "goal": app.image_text_overrides["goal"].get(original_path, original.get("goal", "")),
                     "navigation": navigation,
-                    "pagePath": edited_path or " → ".join(navigation.get("page_path") or []),
-                    "pagePathEdited": bool(edited_path),
+                    "pagePath": edited_path or " → ".join(
+                        name for i, name in enumerate(segments) if i == 0 or segments[i - 1] != name
+                    ),
                     "key": app.key + "|" + item["path"], "appKey": app.key, "app": app.name,
                     "group": f"{app.scene} · {app.name}", "groupStart": group_start,
                     "original": Path(item["path"]).name,

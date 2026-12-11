@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from ..devices.adb import AdbDriver
 
-from .navigation import Navigation
+from .navigation import Navigation, entrance
 from .screen_updates import ScreenUpdates
 from .targets import TargetHistory, TargetUnavailable
 from .runtime import AgentError, Tool, ToolResult
@@ -183,12 +183,23 @@ class DeviceTools:
             outcome["swipe_scope"] = "control" if control is not None else "viewport"
         if self.on_action is not None:
             self.on_action(DeviceAction(name, arguments, previous, control, outcome["executed"]))
+        preview_size = self.shot.size if self.shot else None
         if outcome["executed"] is not False:
             self.shot = None
         prior_preview = self.last_preview
         include_picture = (self.result_picture or name == "swipe_at") and outcome["executed"] is not False
         if include_picture:
             self.result_picture = False
+        if outcome["executed"] is True and name in ("click", "click_at"):
+            if name == "click_at" and before is not None:
+                # Resolve the tapped control against the observation used for this action.
+                width, height = preview_size
+                x = arguments["x"] * before.size[0] / width
+                y = arguments["y"] * before.size[1] / height
+                hits = [c for c in before.controls if entrance(c) and c.bounds[0] <= x < c.bounds[2]
+                        and c.bounds[1] <= y < c.bounds[3]]
+                control = min(hits, key=lambda c: (c.bounds[2]-c.bounds[0]) * (c.bounds[3]-c.bounds[1]), default=None)
+            self.navigation.trigger = entrance(control)
         observation = self.observe(action_picture=include_picture, action=name if outcome["executed"] is not False else "")
         if name == "swipe_at" and include_picture and prior_preview and observation.image:
             outcome["swipe_region_changed"] = swipe_region_changed(prior_preview, observation.image, arguments)
@@ -274,7 +285,7 @@ class DeviceTools:
                     archive_image, _ = encode_screen_jpeg(frame, max_edge=1440, quality=90)
             except Exception as exc:
                 error = f"截图失败（{type(exc).__name__}）"
-        route = self.navigation.observe(screen, action, frame)
+        route = self.navigation.observe(screen, action)
         data["navigation"] = dict(route)
         self.updates.full["navigation"] = dict(route)
         if self.on_observation is not None:
