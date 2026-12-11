@@ -7,7 +7,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from ..devices.adb import AdbDriver
+from ..devices.adb import AdbDriver, DeviceRequestTimeout, device_phase
+from ..tasks import Cancelled
 
 from .navigation import Navigation, entrance
 from .screen_updates import ScreenUpdates
@@ -171,7 +172,9 @@ class DeviceTools:
             self._dispatch(name, arguments, control, previous)
         except TargetUnavailable as exc:
             outcome = {"ok": False, "executed": False, "reason": str(exc)}
-        except AgentError:
+        except DeviceRequestTimeout as exc:
+            raise AgentError(str(exc)) from exc
+        except (AgentError, Cancelled):
             raise
         except Exception as exc:
             outcome = {"ok": False, "executed": "unknown",
@@ -229,8 +232,13 @@ class DeviceTools:
             self._swipe(arguments["direction"], control, screen)
         elif name in ("click", "long_click", "input_text") and control is not None:
             if not self.device.act_on_node(control.selector, control.bounds, name, arguments.get("text")):
-                fresh = self.read_current()
-                target = self.targets.resolve(arguments["target"], fresh, TARGET_CAPABILITIES[name])
+                if self.stop:
+                    self.stop.check()
+                with device_phase("重新定位控件"):
+                    fresh = self.read_current()
+                    target = self.targets.resolve(arguments["target"], fresh, TARGET_CAPABILITIES[name])
+                if self.stop:
+                    self.stop.check()
                 if not self.device.act_on_node(target.selector, target.bounds, name, arguments.get("text")):
                     raise TargetUnavailable("执行前目标已离开，请按最新观察选择")
         else:
@@ -266,6 +274,8 @@ class DeviceTools:
     def read_current(self) -> Screen:
         try:
             return read_screen(self.device, self.revision)
+        except DeviceRequestTimeout as exc:
+            raise AgentError(str(exc)) from exc
         except Exception as exc:
             raise AgentError(f"读取 Android 页面失败（{type(exc).__name__}）") from exc
 

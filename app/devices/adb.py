@@ -1,5 +1,56 @@
+from contextlib import contextmanager
+from logging import WARNING
+from time import monotonic
+
 import adbutils
 import uiautomator2 as u2
+from uiautomator2.exceptions import HTTPTimeoutError, UiObjectNotFoundError
+
+from ..diagnostics import event
+
+
+DEVICE_IO_TIMEOUT = 10
+NODE_LOOKUP_TIMEOUT = 20
+
+
+class DeviceRequestTimeout(TimeoutError):
+    """A device request did not return before its timeout."""
+
+
+@contextmanager
+def device_phase(phase):
+    started = monotonic()
+    event("设备阶段开始", phase=phase)
+    try:
+        yield
+    except Exception as exc:
+        event("设备阶段失败", level=WARNING, phase=phase, error_type=type(exc).__name__,
+              elapsed_ms=round((monotonic() - started) * 1000))
+        raise
+    else:
+        event("设备阶段结束", phase=phase, elapsed_ms=round((monotonic() - started) * 1000))
+
+
+class BoundedAdbDevice(adbutils.AdbDevice):
+    def open_transport(self, command=None, timeout=None):
+        return super().open_transport(command, min(timeout or DEVICE_IO_TIMEOUT, DEVICE_IO_TIMEOUT))
+
+    def shell(self, cmdargs, stream=False, timeout=None, encoding="utf-8", rstrip=True):
+        return super().shell(cmdargs, stream=stream, timeout=min(timeout or DEVICE_IO_TIMEOUT, DEVICE_IO_TIMEOUT),
+                             encoding=encoding, rstrip=rstrip)
+
+    def shell2(self, cmdargs, timeout=None, *args, **kwargs):
+        return super().shell2(cmdargs, min(timeout or DEVICE_IO_TIMEOUT, DEVICE_IO_TIMEOUT), *args, **kwargs)
+
+
+class BoundedAutomationDevice(u2.Device):
+    def jsonrpc_call(self, method, params=None, timeout=DEVICE_IO_TIMEOUT):
+        with device_phase(method):
+            try:
+                return super().jsonrpc_call(method, params, min(timeout, DEVICE_IO_TIMEOUT))
+            except (HTTPTimeoutError, adbutils.AdbTimeout, TimeoutError) as exc:
+                raise DeviceRequestTimeout(f"Android 请求 {method} 超时") from exc
+
 
 
 def discover():
@@ -10,20 +61,25 @@ def discover():
 class AdbDriver:
     def __init__(self, serial):
         self.serial = serial
-        self.device = u2.connect(serial)
+        client = adbutils.AdbClient(socket_timeout=DEVICE_IO_TIMEOUT)
+        self.device = BoundedAutomationDevice(BoundedAdbDevice(client, serial=serial))
 
     def top_activity(self):
-        current = self.device.app_current()
+        with device_phase("读取前台页面"):
+            current = self.device.app_current()
         return current.get("package"), current.get("activity")
 
     def get_screen_size(self):
-        return self.device.window_size()
+        with device_phase("读取屏幕尺寸"):
+            return self.device.window_size()
 
     def dump_ui_hierarchy(self, *, compressed):
-        return self.device.dump_hierarchy(compressed=compressed)
+        with device_phase("读取控件树"):
+            return self.device.dump_hierarchy(compressed=compressed)
 
     def screenshot(self):
-        return self.device.screenshot(format="opencv")
+        with device_phase("采集截图"):
+            return self.device.screenshot(format="opencv")
 
     def start_pkg(self, package):
         if package not in self.device.app_list():
@@ -44,8 +100,7 @@ class AdbDriver:
 
     def act_on_node(self, selector, bounds, action, text=None):
         """Return False only when the node disappeared before dispatch."""
-        from uiautomator2.exceptions import UiObjectNotFoundError
-
+        deadline = monotonic() + NODE_LOOKUP_TIMEOUT
         group = self.device(**selector)
         try:
             count = group.count
@@ -54,6 +109,8 @@ class AdbDriver:
             else:
                 matches = []
                 for index in range(count):
+                    if monotonic() >= deadline:
+                        raise DeviceRequestTimeout("匹配 Android 控件超时")
                     item = group[index]
                     rect = item.info["bounds"]
                     if tuple(rect[k] for k in ("left", "top", "right", "bottom")) == bounds:
@@ -61,12 +118,15 @@ class AdbDriver:
                 if len(matches) != 1:
                     return False
                 obj = matches[0]
-            if action == "click":
-                obj.click(timeout=0)
-            elif action == "long_click":
-                obj.long_click(duration=2.0, timeout=0)
-            else:
-                obj.set_text(text, timeout=0)
+            if monotonic() >= deadline:
+                raise DeviceRequestTimeout("匹配 Android 控件超时")
+            with device_phase("发送控件操作"):
+                if action == "click":
+                    obj.click(timeout=0)
+                elif action == "long_click":
+                    obj.long_click(duration=2.0, timeout=0)
+                else:
+                    obj.set_text(text, timeout=0)
         except UiObjectNotFoundError:
             return False
         return True
