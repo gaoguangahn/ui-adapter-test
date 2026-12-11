@@ -108,7 +108,7 @@ def _execute(outcome, serial, scenes, config, results, progress, on_app, run_sta
                     raise Cancelled
                 if result.status != "completed":
                     outcome.status = "partial"
-                if on_app and result.status == "completed" and any(images.iterdir()):
+                if on_app and result.status in ("completed", "blocked") and any(images.iterdir()):
                     on_app(images)
         stop.check()
     except Cancelled:
