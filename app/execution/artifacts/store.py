@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ...diagnostics import event, log_context
+from ...exploration.navigation import Navigation
 from ...exploration.observation import Screen
 from ...storage.files import atomic_write_json, now
 from ...storage.schemas import AppTestResult
@@ -17,6 +18,7 @@ from .dedup import ScreenshotDeduplicator
 class InspectionArtifacts:
     def __init__(self, case_dir: Path, application: dict, serial: str, model: str, scene: dict,
                  run_id: str, run_started: str):
+        self.navigation = Navigation()
         self.case_dir = case_dir
         self.goals = [{"goal": goal, "status": "pending", "observations": [], "turns": []} for goal in scene["goals"]]
         self.result = AppTestResult(run_id, run_started, application["name"], application["package"], serial, model,
@@ -27,7 +29,7 @@ class InspectionArtifacts:
         self._counts = dict.fromkeys(self._archive_dirs, 0)
 
     def record_observation(self, index: int, screen: Screen, image: bytes | None, error: str | None) -> None:
-        observation = screen.describe() | {"screen_size": screen.size}
+        observation = screen.describe() | {"screen_size": screen.size, "navigation": self.navigation.record}
         if image is None:
             observation["screenshot_error"] = error
             event("截图采集失败", level=WARNING, observation=screen.id, reason=error)
@@ -50,11 +52,8 @@ class InspectionArtifacts:
         event("截图归档完成", saved=self._counts["valid"], excluded=self._counts["invalid"])
 
     def _archive_goal(self, turns: list[dict], screenshots: list[tuple[dict, Path]]) -> None:
-        labels = {}
         outcomes = {}
         for turn in turns:
-            if label := turn.get("observation_label"):
-                labels[label["observation_id"]] = label["label"]
             result = turn.get("result", {})
             if observed := result.get("observation"):
                 outcomes[observed["observation_id"]] = result
@@ -69,13 +68,6 @@ class InspectionArtifacts:
             )
             previous = snapshot
             observation_id = observation["observation_id"]
-            label = labels.get(observation_id)
-            if label is not None:
-                observation["model_label"] = label
-            if label == "invalid":
-                self._move_screenshot(observation, pending, "invalid", "model_rejected")
-                continue
-
             fingerprint = (observation["package"], observation["activity"], sha256(pending.read_bytes()).digest())
             representative = exact_matches.get(fingerprint)
             reason = "same_image"
@@ -92,8 +84,7 @@ class InspectionArtifacts:
                 observation["duplicate_of"] = representative
                 self._move_screenshot(observation, pending, "invalid", reason)
             else:
-                reason = "model_kept" if label == "valid" else "new_observation"
-                path = self._move_screenshot(observation, pending, "valid", reason)
+                path = self._move_screenshot(observation, pending, "valid", "new_observation")
                 exact_matches[fingerprint] = path
                 deduplicator.add_representative(path, snapshot)
 
@@ -114,7 +105,7 @@ class InspectionArtifacts:
     @staticmethod
     def _saved_goal(goal: dict) -> dict:
         fields = ("goal", "status", "summary", "error", "stop_reason", "duration_s")
-        images = ("screenshot", "screenshot_status", "screenshot_reason", "duplicate_of", "screenshot_error")
+        images = ("observation_id", "activity", "navigation", "screenshot", "screenshot_status", "screenshot_reason", "duplicate_of", "screenshot_error")
         return {key: goal[key] for key in fields if goal.get(key) is not None} | {
             "screenshots": [{key: observation[key] for key in images if key in observation}
                             for observation in goal["observations"] if "screenshot_status" in observation or "screenshot_error" in observation],

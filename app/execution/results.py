@@ -3,7 +3,10 @@ from pathlib import Path
 
 from ..review.records import load, read_manual_issues, reference, reports, save, save_manual_issues
 from ..review.service import source_images
-from ..storage.files import read
+from ..storage.files import atomic_write_json, read
+
+
+IMAGE_TEXT_FILES = {"pagePath": "page_paths.json", "goal": "screenshot_goals.json"}
 
 
 @dataclass
@@ -18,9 +21,29 @@ class AppResult:
     screenshots: Path
 
     manual_issues: set[str] = field(init=False)
+    image_text_overrides: dict[str, dict[str, str]] = field(init=False)
 
     def __post_init__(self):
         self.manual_issues = read_manual_issues(self.directory)
+        self.image_text_overrides = {field: self.read_image_text(field) for field in IMAGE_TEXT_FILES}
+
+    def read_image_text(self, field):
+        try:
+            values = read(self.directory / IMAGE_TEXT_FILES[field])["images"]
+        except FileNotFoundError:
+            return {}
+        if field == "pagePath":
+            return {path: " → ".join(value) if isinstance(value, list) else value for path, value in values.items()}
+        return values
+
+    def save_image_text(self, field, path, text):
+        values = self.read_image_text(field)
+        if text.strip():
+            values[path] = text
+        else:
+            values.pop(path, None)
+        atomic_write_json(self.directory / IMAGE_TEXT_FILES[field], {"images": values})
+        self.image_text_overrides[field] = values
 
     @property
     def key(self):
@@ -79,6 +102,11 @@ def read_app(manifest, data):
     directory = manifest.parent
     pictures = directory / "screens"
     images = source_images(pictures)[1] if pictures.is_dir() else []
+    context = {shot["screenshot"]: (goal["goal"], shot.get("navigation") or {})
+               for goal in data.get("goals", []) for shot in goal.get("screenshots", []) if shot.get("screenshot")}
+    for image in images:
+        if image["path"] in context:
+            image["goal"], image["navigation"] = context[image["path"]]
     return AppResult(directory, scene["id"], scene["name"], data["app_name"],
                      data["status"], images, reports(directory), pictures)
 

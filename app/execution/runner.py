@@ -35,7 +35,7 @@ def run_app(device, application, scene, directory, config, progress, run_id, run
                     event("执行目标开始", target=goal)
                     try:
                         result = explore(device, client, package, goal, coverage,
-                                         partial(artifacts.record_observation, index), stop)
+                                         partial(artifacts.record_observation, index), stop, navigation=artifacts.navigation)
                     except Exception as exc:
                         event("执行目标异常", level=ERROR, error_type=type(exc).__name__, exc_info=True)
                         raise

@@ -5,6 +5,7 @@ import QtQuick.Layouts
 Rectangle {
     id: panel
     property var entry: ({})
+    signal stepRequested(int offset)
     readonly property url imageSource: entry.url || ""
     property real zoom: 0
     onImageSourceChanged: {
@@ -56,6 +57,19 @@ Rectangle {
                     height: sourceSize.height * (panel.zoom || fitScale)
                     source: panel.imageSource
                     fillMode: Image.PreserveAspectFit; asynchronous: true
+                    MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.NoButton
+                        enabled: image.status === Image.Ready
+                        onWheel: event => {
+                            if (event.angleDelta.y !== 0) {
+                                event.accepted = true
+                                panel.stepRequested(event.angleDelta.y < 0 ? 1 : -1)
+                            } else {
+                                event.accepted = false
+                            }
+                        }
+                    }
                 }
                 ScrollBar.vertical: ScrollBar {}
                 ScrollBar.horizontal: ScrollBar {}

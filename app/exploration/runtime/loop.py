@@ -35,11 +35,11 @@ class AgentLoop:
         context: dict | None = None,
         finish_tool: Tool | None = None,
         current_screen,
+        name_page,
         summary_prompt: str,
         max_turns: int,
         deadline: float,
         final_summary_timeout: float | None = None,
-        observation_labels: dict[str, str] | None = None,
         cancellation: Cancellation | None = None,
     ) -> AgentResult:
         started = time.monotonic()
@@ -81,19 +81,9 @@ class AgentLoop:
              "summary": {"type": "string", "minLength": 1, "maxLength": 500}},
             finish,
         )}
-        if observation_labels:
-            label_property = {
-                "type": "string",
-                "enum": list(observation_labels),
-                "description": "标记最新一次观察：" + "；".join(
-                    f"{label} = {description}" for label, description in observation_labels.items()
-                ),
-            }
-            tools = {
-                name: replace(tool, properties=tool.properties | {"observation_label": label_property},
-                              optional=tool.optional + ("observation_label",))
-                for name, tool in tools.items()
-            }
+        page_field = {"type": "string", "maxLength": 64, "description": "当前观察的页面名称，沿用上次名称时可省略。"}
+        tools = {key: replace(tool, properties=tool.properties | {"current_page": page_field},
+                              optional=tool.optional + ("current_page",)) for key, tool in tools.items()}
         definitions = [tool.definition() for tool in tools.values()]
         history = Conversation(self.system_prompt, goal, context, initial)
         input_tokens = 0
@@ -177,8 +167,7 @@ class AgentLoop:
             else:
                 latest = history.latest.data
                 observation = latest.get("observation", latest)
-                if observation_labels and (label := arguments.pop("observation_label", None)) is not None:
-                    record["observation_label"] = {"observation_id": observation["observation_id"], "label": label}
+                name_page(arguments.pop("current_page", ""))
                 record["arguments"] = arguments
                 log_args = {key: value for key, value in arguments.items() if key != "text"}
                 if "text" in arguments:
@@ -186,8 +175,7 @@ class AgentLoop:
                 target = arguments.get("target")
                 control = next((entry for entry in observation.get("controls", ())
                                 if entry.split(" | ", 1)[0] == target), None) if target else None
-                event("执行工具", step=step, tool=name, args=log_args, control=control,
-                      label=record.get("observation_label"))
+                event("执行工具", step=step, tool=name, args=log_args, control=control)
                 try:
                     with log_context(step=step):
                         if cancellation:

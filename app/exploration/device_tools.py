@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from ..devices.adb import AdbDriver
 
+from .navigation import Navigation
 from .screen_updates import ScreenUpdates
 from .targets import TargetHistory, TargetUnavailable
 from .runtime import AgentError, Tool, ToolResult
@@ -50,7 +51,8 @@ ObservationCallback = Callable[[Screen, bytes | None, str | None], None]
 class DeviceTools:
     def __init__(self, device: AdbDriver, *, vision: bool = False, observation_overhead: int = 0,
                  on_action: Callable[[DeviceAction], None] | None = None,
-                 on_observation: ObservationCallback | None = None, stop=None):
+                 on_observation: ObservationCallback | None = None, stop=None, navigation=None):
+        self.navigation = navigation or Navigation()
         self.device = device
         self.vision = vision
         self.on_action = on_action
@@ -94,7 +96,7 @@ class DeviceTools:
             ] if self.vision else []),
         ]
 
-    def observe(self, *, picture: bool = False, action_picture: bool = False) -> ToolResult:
+    def observe(self, *, picture: bool = False, action_picture: bool = False, action: str = "") -> ToolResult:
         opening = self.current is None
         self.revision += 1
         self.current = self.updates.bind(self.read_current())
@@ -105,7 +107,7 @@ class DeviceTools:
         requested = picture or (self.vision and opening and not interactive)
         data = self.updates.present(self.current, pixels=requested or action_picture)
         self.targets.remember(self.current, self.updates.listed)
-        result = self._observe_image(self.current, data, send_image=requested or action_picture)
+        result = self._observe_image(self.current, data, action=action, send_image=requested or action_picture)
         if requested and result.image is not None:
             self.result_picture = True
         return result
@@ -187,7 +189,7 @@ class DeviceTools:
         include_picture = (self.result_picture or name == "swipe_at") and outcome["executed"] is not False
         if include_picture:
             self.result_picture = False
-        observation = self.observe(action_picture=include_picture)
+        observation = self.observe(action_picture=include_picture, action=name if outcome["executed"] is not False else "")
         if name == "swipe_at" and include_picture and prior_preview and observation.image:
             outcome["swipe_region_changed"] = swipe_region_changed(prior_preview, observation.image, arguments)
         if before is not None and before.available and self.current is not None and self.current.available:
@@ -256,23 +258,25 @@ class DeviceTools:
         except Exception as exc:
             raise AgentError(f"读取 Android 页面失败（{type(exc).__name__}）") from exc
 
-    def _observe_image(self, screen: Screen, data: dict, *, send_image: bool) -> ToolResult:
+    def _observe_image(self, screen: Screen, data: dict, *, action: str, send_image: bool) -> ToolResult:
         if send_image and not screen.available:
             data["image_unavailable"] = "控件树不可用，无法确认送模图中的密码区域"
             send_image = False
-        if not send_image and self.on_observation is None:
-            return ToolResult(data)
 
         # 归档图和模型预览共用同一次抓取，分别从设备原图缩放。
         frame = None
         archive_image = None
         error = None
-        try:
-            frame = capture_screen(self.device, screen)
-            if self.on_observation is not None:
-                archive_image, _ = encode_screen_jpeg(frame, max_edge=1440, quality=90)
-        except Exception as exc:
-            error = f"截图失败（{type(exc).__name__}）"
+        if send_image or self.on_observation is not None:
+            try:
+                frame = capture_screen(self.device, screen)
+                if self.on_observation is not None:
+                    archive_image, _ = encode_screen_jpeg(frame, max_edge=1440, quality=90)
+            except Exception as exc:
+                error = f"截图失败（{type(exc).__name__}）"
+        route = self.navigation.observe(screen, action, frame)
+        data["navigation"] = dict(route)
+        self.updates.full["navigation"] = dict(route)
         if self.on_observation is not None:
             self.on_observation(screen, archive_image, error)
         if not send_image:

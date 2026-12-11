@@ -51,6 +51,7 @@ class Desktop(QObject):
     changed = Signal()
     thumbnailsChanged = Signal()
     selectedImageChanged = Signal()
+    imageTextSaved = Signal(str, str)
     notification = Signal(str)
     readyToClose = Signal()
 
@@ -79,6 +80,11 @@ class Desktop(QObject):
         self._thumbnail_rows = []
         self._selected_image = {}
         self.changed.connect(self.update_result_images)
+        self._pending_image_text = None
+        self._image_text_timer = QTimer(self)
+        self._image_text_timer.setSingleShot(True)
+        self._image_text_timer.setInterval(350)
+        self._image_text_timer.timeout.connect(self.flush_image_text)
         self.execution_job = None
         self.discovery_job = None
         self.review_job = None
@@ -498,6 +504,7 @@ class Desktop(QObject):
 
     @Slot()
     def refreshResults(self):
+        self.flush_image_text()
         try:
             self.results.refresh(self.locations.default_results)
         except OSError as error:
@@ -534,6 +541,7 @@ class Desktop(QObject):
     def openFolder(self, url):
         if not url.isLocalFile():
             return
+        self.flush_image_text()
         try:
             self.results.external(Path(url.toLocalFile()))
         except (OSError, ValueError) as error:
@@ -564,15 +572,39 @@ class Desktop(QObject):
         self.results.audit_id, self.results.image_key = identifier, ""
         self.changed.emit()
 
-    @Slot(bool)
-    def filterIssues(self, value):
-        self.results.only_issues = value
+    @Slot(str)
+    def filterImages(self, value):
+        self.results.image_filter = value
         self.changed.emit()
 
     @Slot(str)
     def selectImage(self, identifier):
+        self.flush_image_text()
         self.results.image_key = identifier
         self.update_selected_image()
+
+    @Slot(str, str, str)
+    def queueImageText(self, key, field, text):
+        identifier = (key, field)
+        if self._pending_image_text and self._pending_image_text[0] != identifier:
+            self.flush_image_text()
+        if target := self.results.image_text_target(key):
+            self._pending_image_text = (identifier, target, text)
+            self._image_text_timer.start()
+
+    def flush_image_text(self):
+        if not self._pending_image_text:
+            return
+        self._image_text_timer.stop()
+        (key, field), (app, path), text = self._pending_image_text
+        self._pending_image_text = None
+        try:
+            self.results.save_image_text(app, field, path, text)
+        except (OSError, ValueError, KeyError) as error:
+            self.notification.emit(f"截图信息保存失败：{error}")
+            return
+        self.update_result_images()
+        self.imageTextSaved.emit(key, field)
 
     @Slot("QVariantList", result=bool)
     def startScopeReview(self, identifiers):
@@ -728,6 +760,7 @@ class Desktop(QObject):
 
     @Slot(result=bool)
     def canClose(self):
+        self.flush_image_text()
         return not (self.execution_job or self.review_job or self.discovery_job or self.model_job or self.queue)
 
     @Slot()

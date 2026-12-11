@@ -2,10 +2,11 @@ from pathlib import Path
 
 from PySide6.QtCore import QUrl
 
-from ..execution.results import AppResult, TestResult, issue, scan_results
+from ..execution.results import AppResult, TestResult, issue, read_app, scan_results
 from ..review.jobs import review_progress
 from ..review.records import definitions, image_path, reference, reports
 from ..review.service import source_images
+from ..storage.files import read
 
 SCOPE_LABELS = {"run": "整批审核", "scene": "场景审核", "app": "单 App 审核", "auto": "自动审核",
                 "folder": "本地图片", "selected": "手动审核"}
@@ -22,10 +23,11 @@ class ResultsState:
         self.scope = ""
         self.audit_id = ""
         self.image_key = ""
-        self.only_issues = True
+        self.image_filter = "issue"
         self.checked = set()
         self._image_context = None
         self._image_rows = []
+        self._image_counts = {}
         self._images_by_key = {}
 
     def refresh(self, root):
@@ -48,16 +50,20 @@ class ResultsState:
         self.run = self.lookup(identifier)
         self._image_context = None
         self.scope, self.audit_id, self.image_key = "", "", ""
-        self.only_issues = True
+        self.image_filter = "issue"
         self.checked.clear()
 
     def external(self, folder):
         directory, images = source_images(folder)
-        app = AppResult(directory, "external", "本地图片", folder.name, "", images, reports(directory), folder)
+        manifest = directory / "test.json"
+        if folder.name == "screens" and manifest.is_file():
+            app = read_app(manifest, read(manifest))
+        else:
+            app = AppResult(directory, "external", "本地图片", folder.name, "", images, reports(directory), folder)
         self.run = TestResult("external", "", "", [app])
         self._image_context = None
         self.scope, self.audit_id, self.image_key = app.key, "", ""
-        self.only_issues = False
+        self.image_filter = "all"
         self.checked.clear()
 
     @property
@@ -123,7 +129,7 @@ class ResultsState:
             for report in ordered]
 
     def image_rows(self):
-        context = (id(self.run), self.scope, self.audit_id, self.only_issues)
+        context = (id(self.run), self.scope, self.audit_id, self.image_filter)
         if self._image_context != context:
             self._image_rows = self._build_image_rows()
             self._images_by_key = {row["key"]: row for row in self._image_rows}
@@ -132,6 +138,7 @@ class ResultsState:
 
     def _build_image_rows(self):
         rows = []
+        counts = dict.fromkeys(("all", "issue", "clear"), 0)
         for app in self.apps():
             audit = app.report(self.audit_id)
             entries = {item["path"]: item for item in audit["images"]} if audit else {}
@@ -147,10 +154,21 @@ class ResultsState:
                     if original_path in app.manual_issues:
                         item["decision"] = "manual_issue"
                 has_issue = issue(item)
-                if self.only_issues and not has_issue:
+                is_clear = not has_issue and (item["status"] == "clear" or item.get("decision") == "false_positive")
+                counts["all"] += 1
+                counts["issue"] += has_issue
+                counts["clear"] += is_clear
+                if (self.image_filter == "issue" and not has_issue) or (self.image_filter == "clear" and not is_clear):
                     continue
                 path = image_path(app.directory, item)
+                original = originals.get(original_path, {})
+                edited_path = app.image_text_overrides["pagePath"].get(original_path)
+                navigation = original.get("navigation", {})
                 rows.append(item | {
+                    "goal": app.image_text_overrides["goal"].get(original_path, original.get("goal", "")),
+                    "navigation": navigation,
+                    "pagePath": edited_path or " → ".join(navigation.get("page_path") or []),
+                    "pagePathEdited": bool(edited_path),
                     "key": app.key + "|" + item["path"], "appKey": app.key, "app": app.name,
                     "group": f"{app.scene} · {app.name}", "groupStart": group_start,
                     "original": Path(item["path"]).name,
@@ -162,6 +180,7 @@ class ResultsState:
                     "hasIssue": has_issue,
                 })
                 group_start = False
+        self._image_counts = counts
         return rows
 
     def select_image(self):
@@ -193,6 +212,18 @@ class ResultsState:
             self.image_key = row["key"]
         else:
             self.image_key = rows[min(index, len(rows) - 1)]["key"] if rows else ""
+
+    def image_text_target(self, key):
+        self.image_rows()
+        row = self._images_by_key.get(key)
+        if row is None:
+            return None
+        app = next(app for app in self.apps() if app.key == row["appKey"])
+        return app, row["path"]
+
+    def save_image_text(self, app, field, path, text):
+        app.save_image_text(field, path, text)
+        self._image_context = None
 
     def image_reference(self):
         row = self.select_image()
@@ -258,12 +289,14 @@ class ResultsState:
             external_progress = review_progress(app.report(batch), live=bool(batch))
             if stopping and external_progress["state"] == "running":
                 external_progress["status"] = f"正在停止 · {external_progress['percent']}%"
+        self.image_rows()
         return {
             "runs": summaries, "runId": active.id if active else "",
             "runName": active.name if active else "",
             "device": active.serial if active else "", "scenes": len(active.scenes) if active else 0,
             "appCount": len(active.apps) if active else 0, "scopes": scopes, "scopeId": self.scope,
             "scopeName": scope_name, "reviewable": len(self.review_apps(active_run)),
-            "auditId": self.audit_id, "audits": self.audit_rows(), "onlyIssues": self.only_issues,
+            "auditId": self.audit_id, "audits": self.audit_rows(), "imageFilter": self.image_filter,
+            "imageCounts": self._image_counts,
             "externalStatus": external_progress.get("status", ""),
         }

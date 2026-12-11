@@ -49,8 +49,17 @@ Item {
                 onActivated: desktop.selectAudit(currentValue)
             }
             Rectangle { width: 1; height: 26; color: Theme.line }
-            ToolAction { text: "只看问题"; primary: page.result.onlyIssues; onClicked: desktop.filterIssues(true) }
-            ToolAction { text: "全部截图"; primary: !page.result.onlyIssues; onClicked: desktop.filterIssues(false) }
+            Repeater {
+                model: [{id: "all", label: "全部截图"}, {id: "issue", label: "问题截图"}, {id: "clear", label: "非问题截图"}]
+                ToolAction {
+                    required property var modelData
+                    objectName: "imageFilter_" + modelData.id
+                    text: modelData.label + " " + page.result.imageCounts[modelData.id]
+                    primary: page.result.imageFilter === modelData.id
+                    leftPadding: 10; rightPadding: 10
+                    onClicked: desktop.filterImages(modelData.id)
+                }
+            }
             Item { Layout.fillWidth: true }
             ToolAction {
                 objectName: "reviewScope"
@@ -140,10 +149,12 @@ Item {
                 Layout.fillHeight: true
                 model: desktop.thumbnails
                 currentIndex: model.findIndex(item => item.key === page.image.key)
-                onModelChanged: Qt.callLater(() => {
-                    if (thumbnails.currentIndex >= 0)
-                        thumbnails.positionViewAtIndex(thumbnails.currentIndex, ListView.Contain)
-                })
+                function showCurrent() {
+                    if (currentIndex >= 0)
+                        positionViewAtIndex(currentIndex, ListView.Contain)
+                }
+                onModelChanged: Qt.callLater(showCurrent)
+                onCurrentIndexChanged: Qt.callLater(showCurrent)
                 clip: true; spacing: 4
                 ScrollBar.vertical: ScrollBar {}
                 delegate: Column {
@@ -174,12 +185,20 @@ Item {
                 Label {
                     visible: parent.count === 0
                     width: parent.width; wrapMode: Text.Wrap
-                    text: page.result.onlyIssues ? "此范围暂无问题图，可切换到全部截图" : "此范围暂无截图"
+                    text: ({issue: "此范围暂无问题截图", clear: "此范围暂无非问题截图"})[page.result.imageFilter] || "此范围暂无截图"
                     color: Theme.muted
                 }
             }
             Rectangle { Layout.preferredWidth: 1; Layout.fillHeight: true; color: Theme.line }
-            ResultImage { Layout.fillWidth: true; Layout.fillHeight: true; entry: page.image }
+            ResultImage {
+                Layout.fillWidth: true; Layout.fillHeight: true
+                entry: page.image
+                onStepRequested: offset => {
+                    const index = thumbnails.currentIndex + offset
+                    if (thumbnails.currentIndex >= 0 && index >= 0 && index < thumbnails.count)
+                        desktop.selectImage(thumbnails.model[index].key)
+                }
+            }
             Rectangle { Layout.preferredWidth: 1; Layout.fillHeight: true; color: Theme.line }
             ColumnLayout {
                 Layout.preferredWidth: Math.min(269, page.width * 0.237)
@@ -197,39 +216,87 @@ Item {
                     }
                 }
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
-                Label { visible: !!page.image.app; text: "App    " + (page.image.app || ""); color: Theme.ink; elide: Text.ElideRight; Layout.fillWidth: true }
-                ToolAction {
-                    visible: (page.image.issueSnapshot || []).length > 0
-                    text: "查看当时的检查项（" + (page.image.issueSnapshot || []).length + "）"
-                    quiet: true
-                    onClicked: snapshot.open()
-                }
                 ScrollView {
                     id: notes
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     contentWidth: availableWidth
                     clip: true
-                    Column {
+                    ColumnLayout {
                         width: notes.availableWidth
-                        spacing: 7
-                        Repeater {
-                            model: page.image.issues || []
-                            Column {
-                                required property var modelData
-                                width: notes.availableWidth
-                                spacing: 9
-                                Rectangle { width: parent.width; height: 1; color: Theme.line }
-                                Label { width: parent.width; text: modelData.name; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: Theme.ink; font.weight: Font.DemiBold }
-                                Label { width: parent.width; text: "观察    " + modelData.reason; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: Theme.ink }
+                        spacing: 12
+                        ColumnLayout {
+                            id: pathInfo
+                            readonly property var nav: page.image.navigation || ({})
+                            readonly property bool pathAvailable: !!page.image.pagePathEdited || nav.path_status === "confirmed"
+                            visible: !!page.image.key
+                            Layout.fillWidth: true
+                            spacing: 3
+
+                            Label { text: "应用内路径"; color: Theme.ink; font.weight: Font.DemiBold }
+                            ResultTextField {
+                                id: pathField
+                                objectName: "imagePathField"
+                                Accessible.name: "应用内路径"
+                                Layout.fillWidth: true
+                                imageKey: page.image.key || ""
+                                field: "pagePath"
+                                savedText: pathInfo.pathAvailable ? page.image.pagePath : ""
+                                placeholderText: "点击填写路径"
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                visible: !pathInfo.pathAvailable && !pathField.text && !!pathInfo.nav.path_status
+                                wrapMode: Text.Wrap
+                                textFormat: Text.PlainText
+                                color: Theme.muted
+                                text: "当前页面 " + (pathInfo.nav.page_name || "待确认")
+                                      + (page.image.pagePath ? "\n最近确认路径 " + page.image.pagePath : "")
                             }
                         }
-                        Label { width: parent.width; visible: !!text; text: page.image.error || ""; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: Theme.muted }
+                        ColumnLayout {
+                            visible: !!page.image.key
+                            Layout.fillWidth: true
+                            spacing: 3
+                            Label { text: "测试目标"; color: Theme.ink; font.weight: Font.DemiBold }
+                            ResultTextField {
+                                objectName: "imageGoalField"
+                                Accessible.name: "测试目标"
+                                Layout.fillWidth: true
+                                imageKey: page.image.key || ""
+                                field: "goal"
+                                savedText: page.image.goal || ""
+                                placeholderText: "点击填写测试目标"
+                            }
+                        }
+                        ColumnLayout {
+                            visible: (page.image.issues || []).length > 0
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Label { text: "问题描述"; color: Theme.ink; font.weight: Font.DemiBold }
+                            Repeater {
+                                model: page.image.issues || []
+                                ColumnLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: 2
+                                    Label { visible: !!text; Layout.fillWidth: true; text: modelData.name; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: Theme.ink }
+                                    Label { Layout.fillWidth: true; text: modelData.reason; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: Theme.ink }
+                                }
+                            }
+                        }
+                        Label { Layout.fillWidth: true; visible: !!text; text: page.image.error || ""; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: Theme.muted }
+                        ToolAction {
+                            visible: (page.image.issueSnapshot || []).length > 0
+                            text: "查看当时的检查项（" + (page.image.issueSnapshot || []).length + "）"
+                            quiet: true
+                            onClicked: snapshot.open()
+                        }
                     }
                 }
                 ToolAction {
                     objectName: "markImageIssue"
-                    visible: !!page.image.key && (page.image.hasIssue || !page.result.onlyIssues)
+                    visible: !!page.image.key
                     text: page.image.hasIssue ? "标记误报" : "标为问题"
                     enabled: !page.view.reviewBusy && !page.view.closing
                     onClicked: desktop.markImageIssue(!page.image.hasIssue)
